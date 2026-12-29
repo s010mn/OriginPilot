@@ -1,5 +1,6 @@
-"""Offline routing, startup isolation and read-only project probes. No Origin license needed."""
 import ast
+import json
+import tempfile
 import sys
 import unittest
 from pathlib import Path
@@ -14,7 +15,6 @@ exec(compile(SOURCE.rsplit("\n_main()", 1)[0], "wrapper.py", "exec"), SCOPE)
 
 class EngineTests(unittest.TestCase):
     def route(self, version, engine="auto", modern=True):
-        """Use version stand-ins to verify selection only, never emulate plotting."""
         self.rec = {}
         po = SimpleNamespace(LT_get_var=lambda _: version, LT_execute=None, Save=None,
                              PGTYPE_WKS=2, PGTYPE_GRAPH=3)
@@ -26,7 +26,7 @@ class EngineTests(unittest.TestCase):
         return self.rec["engine"]
 
     def test_python37_grammar(self):
-        for source in (SOURCE, *((ASSETS / name).read_text(encoding="utf-8") for name in ("plot.py", "calibrate.py", "revise.py"))):
+        for source in (SOURCE, *((ASSETS / name).read_text(encoding="utf-8") for name in ("plot.py", "calibrate.py", "revise.py","operations.py","compose.py","peaks.py"))):
             ast.parse(source, feature_version=(3, 7))
 
     def test_versions_and_b_releases(self):
@@ -55,6 +55,18 @@ class EngineTests(unittest.TestCase):
                               desktop_pids=[SCOPE["os"].getpid()]), rec, True)
         self.assertEqual(rec["error_code"], "desktop_refused")
         self.assertNotIn("private_instance", rec)
+
+    def test_origin_ownership_before_fallible_source_read(self):
+        with tempfile.TemporaryDirectory() as folder:
+            receipt = Path(folder) / "_rcpt_local.json"
+            job = dict(run_id="local", script_file="", out_dir=folder, base_name="a",
+                       desktop_pids=[], receipt_path=str(receipt), source_file=str(Path(folder) / "missing.py"))
+            with self.assertRaises(FileNotFoundError):
+                SCOPE["_render"](job, {}, False)
+            self.assertFalse(receipt.exists())
+            owner = json.loads(receipt.with_suffix(".owner").read_text(encoding="utf-8"))
+            self.assertEqual(owner, dict(run_id="local", pid=SCOPE["os"].getpid(),
+                                         private_instance=True, phase="prepare"))
 
     def test_legacy_open_only_allows_readonly(self):
         self.route(9.7)

@@ -1,5 +1,3 @@
-//! 准备本地作业，在独立实例中运行可信脚本并核验导出文件。
-
 use crate::{
     audit,
     com::{self, WorkerRequest},
@@ -15,10 +13,8 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-/// 嵌入 7 主题纯事实 API 卡（零模板、零配色、零字号推荐）。
 pub const API_DOC: &str = include_str!("../assets/origin2027-doc.txt");
 
-/// 禁用外部绘图/绕过库前缀列表（Rust 预检与 Origin Python AST 检保持同源）。
 const BANNED_MODULES: &[&str] = &[
     "matplotlib",
     "pylab",
@@ -57,7 +53,6 @@ const BANNED_MODULES: &[&str] = &[
     "socket",
 ];
 
-/// 按主题抽取中性 API 文档（支持全部输出或单个主题）。
 pub fn get_doc_text(topic: Option<&str>) -> Result<String, String> {
     let Some(topic) = topic else {
         return Ok(API_DOC.to_owned());
@@ -93,7 +88,6 @@ pub fn validate_safe_labtalk(expr: &str) -> Result<(), String> {
     }
 }
 
-/// 轻量级 Python 源码预检：剥离注释和字符串后再扫禁用导入（完整语法由 Origin 侧 `ast` 复验）。
 pub fn fast_precheck_python(src: &str) -> Result<(), (u64, String)> {
     let mut in_triple: Option<char> = None;
     for (idx, raw_line) in src.lines().enumerate() {
@@ -103,7 +97,6 @@ pub fn fast_precheck_python(src: &str) -> Result<(), (u64, String)> {
         if trimmed.is_empty() {
             continue;
         }
-        // 检查每一条由分号分隔的子语句。
         for stmt in trimmed.split(';') {
             let s = stmt.trim();
             if let Some(rest) = s.strip_prefix("import ") {
@@ -146,7 +139,6 @@ pub fn fast_precheck_python(src: &str) -> Result<(), (u64, String)> {
     Ok(())
 }
 
-/// 仅匹配独立裸函数调用（如 `exec(`），绝不误伤 `op.lt_exec(` 等属性方法或带前缀标识符。
 fn has_bare_call(stmt: &str, call: &str) -> bool {
     let bytes = stmt.as_bytes();
     let mut start = 0;
@@ -251,7 +243,6 @@ struct SheetInfo {
     columns: usize,
 }
 
-/// Origin 侧 Python 3.14 可信包装器写回的 JSON 回执。
 #[derive(Debug, Deserialize)]
 struct WrapperReceipt {
     run_id: String,
@@ -315,17 +306,22 @@ pub enum Source {
     Inline(String, bool),
     Figure(String, bool),
     Batch(Vec<crate::batch::Task>),
-    Probe(Option<PathBuf>),
+    Probe(Option<PathBuf>, Option<u32>),
 }
 
-pub fn probe(project: Option<PathBuf>, timeout: u64, engine: crate::Engine) -> Receipt {
+pub fn probe(
+    project: Option<PathBuf>,
+    timeout: u64,
+    engine: crate::Engine,
+    rows: Option<u32>,
+) -> Receipt {
     let name = if project.is_some() {
         "inspect"
     } else {
         "doctor"
     };
     let mut r = render(
-        Source::Probe(project),
+        Source::Probe(project, rows),
         &crate::Output {
             engine,
             out_dir: std::env::temp_dir(),
@@ -342,6 +338,27 @@ pub fn probe(project: Option<PathBuf>, timeout: u64, engine: crate::Engine) -> R
     r
 }
 
+const MAX_WRAPPER_RECEIPT_BYTES: usize = 16 * 1024 * 1024;
+
+fn read_capped(path: &Path, limit: usize) -> std::io::Result<Option<String>> {
+    use std::io::Read;
+
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Ok(None);
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+fn read_wrapper_receipt(path: &Path) -> std::io::Result<Option<String>> {
+    read_capped(path, MAX_WRAPPER_RECEIPT_BYTES)
+}
+
 pub fn render(source: Source, output: &crate::Output, allow_partial: bool) -> Receipt {
     let started = Instant::now();
     if let Err(r) = output.validate() {
@@ -354,9 +371,13 @@ pub fn render(source: Source, output: &crate::Output, allow_partial: bool) -> Re
     let expect_layers = output.expect_layers;
     let do_audit = output.audit || expect_layers.is_some();
     let width_mm = output.width_mm;
-    let probe = matches!(source, Source::Probe(_));
+    let probe = matches!(source, Source::Probe(..));
+    let sample_rows = match &source {
+        Source::Probe(_, rows) => *rows,
+        _ => None,
+    };
     let project = match &source {
-        Source::Probe(Some(path)) => match path.canonicalize() {
+        Source::Probe(Some(path), _) => match path.canonicalize() {
             Ok(abs)
                 if abs.is_file()
                     && abs
@@ -385,7 +406,7 @@ pub fn render(source: Source, output: &crate::Output, allow_partial: bool) -> Re
             batch = jobs;
             (PathBuf::from("<batch>"), Vec::new())
         }
-        Source::Probe(_) => (PathBuf::from("<doctor>"), Vec::new()),
+        Source::Probe(..) => (PathBuf::from("<doctor>"), Vec::new()),
         Source::Figure(src, _) => (PathBuf::from("<figure>"), src.into_bytes()),
         Source::Inline(src, _) => (PathBuf::from("<plot>"), src.into_bytes()),
         Source::File(path) => match fs::canonicalize(&path)
@@ -420,7 +441,6 @@ pub fn render(source: Source, output: &crate::Output, allow_partial: bool) -> Re
         }
     };
 
-    // 2. 快速静态预检（在抢锁前挡掉禁用库导入）。
     if let Err((line, msg)) = fast_precheck_python(script_text) {
         let mut r = Receipt::err(
             Some("run-py"),
@@ -526,7 +546,6 @@ pub fn render(source: Source, output: &crate::Output, allow_partial: bool) -> Re
             "Use another --out-dir",
         );
     }
-    // 超时后旧的 Origin 可能仍在工作。只有本次持锁的父进程可发布到最终目录。
     let stage = match tempfile::Builder::new()
         .prefix(".originpilot-")
         .tempdir_in(&out_abs)
@@ -566,7 +585,7 @@ pub fn render(source: Source, output: &crate::Output, allow_partial: bool) -> Re
         "engine":output.engine,
         "batch":batch,
         "desktop_pids": watch::find_origin_pids(),
-        "probe":probe,
+        "probe":probe, "sample_rows":sample_rows,
         "project":project,
         "out_dir": stage.path().to_string_lossy(),
         "destination": out_abs.to_string_lossy(),
@@ -616,10 +635,21 @@ pub fn render(source: Source, output: &crate::Output, allow_partial: bool) -> Re
         "execute",
     );
 
-    // 无论成功失败都清理临时作业文件（回执先读再删）。
     let _ = fs::remove_file(&job_path);
     let _ = fs::remove_file(&wrapper_path);
-    let raw_wrapper_receipt = fs::read_to_string(&receipt_path).ok();
+    let owner = com::read_owner(&receipt_path);
+    let origin_context = owner
+        .as_ref()
+        .map(|o| {
+            format!(
+                " [private Origin PID {}, last phase: {}]",
+                o["pid"],
+                o["phase"].as_str().unwrap_or("unknown")
+            )
+        })
+        .unwrap_or_default();
+    let _ = fs::remove_file(receipt_path.with_extension("owner"));
+    let raw_wrapper_receipt = read_wrapper_receipt(&receipt_path);
     let _ = fs::remove_file(&receipt_path);
 
     let sup = match sup {
@@ -647,7 +677,7 @@ pub fn render(source: Source, output: &crate::Output, allow_partial: bool) -> Re
             "timeout",
             "execute",
             format!(
-                "COM worker exceeded {timeout_sec}s timeout; terminated private worker only (Origin64.exe untouched)"
+                "COM worker exceeded {timeout_sec}s timeout; terminated private worker only (Origin64.exe untouched){origin_context}"
             ),
             "A timed-out Origin job can still be running. Inspect processes and use a fresh output name.",
         );
@@ -678,7 +708,8 @@ pub fn render(source: Source, output: &crate::Output, allow_partial: bool) -> Re
             "execute",
             wr.detail
                 .clone()
-                .unwrap_or_else(|| "COM execution error".to_owned()),
+                .unwrap_or_else(|| "COM execution error".to_owned())
+                + &origin_context,
             "Check whether a private Origin process is still running before retrying. Never terminate a desktop session.",
         );
         r.run_id = Some(run_id);
@@ -688,19 +719,26 @@ pub fn render(source: Source, output: &crate::Output, allow_partial: bool) -> Re
         return r;
     }
 
-    // 6. 解析并核验带 run_id 挑战的包装器回执。
+    let receipt_too_large = matches!(&raw_wrapper_receipt, Ok(None));
     let wrec: WrapperReceipt = match raw_wrapper_receipt
+        .ok()
+        .flatten()
         .as_deref()
         .and_then(|s| serde_json::from_str::<WrapperReceipt>(s).ok())
     {
-        Some(w) if w.run_id == run_id => w,
+        Some(w)
+            if w.run_id == run_id
+                && (!w.ok || owner.as_ref().is_some_and(|record| record["pid"] == w.pid)) =>
+        {
+            w
+        }
         Some(_) => {
             let mut r = Receipt::err(
                 Some("run-py"),
                 7,
                 "receipt_invalid",
                 "receipt",
-                "wrapper receipt run_id mismatch",
+                "wrapper receipt run_id mismatch or missing instance ownership",
                 "stale receipt rejected; retry",
             );
             r.run_id = Some(run_id);
@@ -710,14 +748,28 @@ pub fn render(source: Source, output: &crate::Output, allow_partial: bool) -> Re
             return r;
         }
         None => {
-            let mut r = Receipt::err(
-                Some("run-py"),
-                7,
-                "receipt_missing",
-                "receipt",
-                "Origin Python wrapper did not produce a receipt (Origin may have rejected run -pyf or shown a blocking modal)",
-                "Run origin2027 doctor and check the Origin Python installation",
-            );
+            let (code, message, hint) = if receipt_too_large {
+                if sample_rows.is_some() {
+                    (
+                        "receipt_too_large",
+                        "inspect --rows wrapper receipt exceeds 16 MiB",
+                        "Reduce --rows and retry",
+                    )
+                } else {
+                    (
+                        "receipt_too_large",
+                        "Origin Python wrapper receipt exceeds 16 MiB",
+                        "Reduce project metadata or verification output size and retry",
+                    )
+                }
+            } else {
+                (
+                    "receipt_missing",
+                    "Origin Python wrapper did not produce a receipt (Origin may have rejected run -pyf or shown a blocking modal)",
+                    "Run origin2027 doctor and check the Origin Python installation",
+                )
+            };
+            let mut r = Receipt::err(Some("run-py"), 7, code, "receipt", message, hint);
             r.run_id = Some(run_id);
             r.lock_wait_ms = lock_wait_ms;
             r.modal_alerts = sup.modal_alerts;
@@ -772,7 +824,7 @@ pub fn render(source: Source, output: &crate::Output, allow_partial: bool) -> Re
             "doctor",
             Some(serde_json::json!({
                 "origin_pid":wrec.pid,"origin_version":wrec.origin_version,
-                "engine":wrec.engine,"compatibility":wrec.compatibility,"python":wrec.python,"isolated":true,"graphs":wrec.graphs,"sheets":wrec.sheets,"plot_counts":wrec.plot_counts
+                "engine":wrec.engine,"compatibility":wrec.compatibility,"python":wrec.python,"isolated":true,"graphs":wrec.graphs,"samples":wrec.verification,"sheets":wrec.sheets,"plot_counts":wrec.plot_counts
             })),
         );
         r.elapsed_ms = started.elapsed().as_millis() as u64;
@@ -923,7 +975,6 @@ impl Export<'_> {
             return r;
         }
 
-        // 8. 核验四件套产物存在性、新鲜度与文件头真实性。
         let expected = [
             ("opju", format!("{base_name}.opju")),
             ("png", format!("{base_name}.png")),
@@ -970,8 +1021,8 @@ impl Export<'_> {
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
-            // 允许 1500 ms 文件系统时间戳粒度缓冲，但严防旧产物冒充本轮结果。
-            if mtime_ms + 1500 < started_unix_ms {
+            const MTIME_GRANULARITY_SLACK_MS: u64 = 1500;
+            if mtime_ms + MTIME_GRANULARITY_SLACK_MS < started_unix_ms {
                 let mut r = Receipt::err(
                     Some("run-py"),
                     9,
@@ -1048,10 +1099,17 @@ impl Export<'_> {
                 return r;
             }
         }
-        // 9. 如启用 --audit，则在同进程纯 Rust 离线完成几何体检（不额外拉进程）。
         let mut audit_env = None;
         let mut audit_failed_code: Option<&'static str> = None;
         if do_audit && let Some(ref png) = png_bytes {
+            let native_3d_layers = wrec
+                .graphs
+                .as_ref()
+                .and_then(|v| v.as_array())
+                .filter(|g| g.len() == 1)
+                .and_then(|g| g[0]["layers"].as_array())
+                .filter(|layers| layers.iter().any(|l| l.get("z").is_some()))
+                .map(Vec::len);
             match audit::run_audit(
                 png,
                 svg_bytes.as_deref(),
@@ -1059,6 +1117,7 @@ impl Export<'_> {
                 "pre1",
                 width_mm,
                 expect_layers,
+                native_3d_layers,
             ) {
                 Ok(env) => {
                     if env.status == "fail" {
@@ -1292,5 +1351,27 @@ mod tests {
             fs::write(&cache, data).unwrap();
             assert!(replay(&cache, out.path(), "figure", "test").is_none());
         }
+    }
+
+    #[test]
+    fn wrapper_receipt_read_enforces_size_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let small = dir.path().join("small.json");
+        fs::write(&small, "0123456789abcdef").unwrap();
+        assert_eq!(
+            read_capped(&small, 16).unwrap().as_deref(),
+            Some("0123456789abcdef")
+        );
+        assert_eq!(read_capped(&small, 15).unwrap(), None);
+        assert_eq!(
+            read_wrapper_receipt(&small).unwrap().as_deref(),
+            Some("0123456789abcdef")
+        );
+
+        let oversized = dir.path().join("oversized.json");
+        let file = fs::File::create(&oversized).unwrap();
+        file.set_len((MAX_WRAPPER_RECEIPT_BYTES + 1) as u64)
+            .unwrap();
+        assert_eq!(read_wrapper_receipt(&oversized).unwrap(), None);
     }
 }

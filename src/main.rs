@@ -2,6 +2,7 @@ mod audit;
 mod batch;
 mod calibrate;
 mod com;
+mod compose;
 mod envelope;
 mod gate;
 mod plot;
@@ -74,6 +75,9 @@ enum Commands {
         #[arg(long, value_enum, default_value_t)]
         engine: Engine,
         project: PathBuf,
+        /// 显式读取每个工作表和矩阵的前 N 行。默认不返回单元格内容。
+        #[arg(long, value_parser=clap::value_parser!(u32).range(1..=100000))]
+        rows: Option<u32>,
         #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..))]
         timeout: u64,
     },
@@ -85,6 +89,13 @@ enum Commands {
         /// 记录并复用同一绘图请求。仅在四个文件校验均通过时跳过 Origin。
         #[arg(long)]
         reuse: bool,
+        #[command(flatten)]
+        output: Output,
+    },
+    /// 从命名数据表、分析步骤和图层 JSON 组装原生 Origin 工程。
+    Compose {
+        #[command(flatten)]
+        plan: compose::Args,
         #[command(flatten)]
         output: Output,
     },
@@ -231,7 +242,6 @@ fn emit_receipt(r: &Receipt) -> i32 {
 }
 
 fn main() {
-    // 优先检查私有 COM worker 入口（避免 clap 子命令解析干扰）。
     if std::env::args_os()
         .skip(1)
         .eq([std::ffi::OsString::from("--internal-com-worker")])
@@ -260,7 +270,7 @@ fn main() {
                         "usage",
                         "args",
                         e.to_string().trim().to_owned(),
-                        "run 'origin2027 --help' for supported subcommands: doctor, plot, calibrate, revise, batch, inspect, run-py, scan, audit, status, dismiss, doc, lt",
+                        "run 'origin2027 --help' for supported subcommands: doctor, plot, compose, calibrate, revise, batch, inspect, run-py, scan, audit, status, dismiss, doc, lt",
                     );
                     std::process::exit(emit_receipt(&r));
                 }
@@ -275,7 +285,7 @@ fn main() {
             "usage",
             "args",
             "missing subcommand",
-            "use one of: doctor, plot, calibrate, revise, batch, inspect, run-py, scan, audit, status, dismiss, doc, lt",
+            "use one of: doctor, plot, compose, calibrate, revise, batch, inspect, run-py, scan, audit, status, dismiss, doc, lt",
         );
         std::process::exit(emit_receipt(&r));
     };
@@ -295,13 +305,15 @@ fn main() {
             timeout,
         } => emit_receipt(&handle_lt(exec, get_str, get_var, lock_timeout, timeout)),
         Commands::Doctor { timeout, engine } => {
-            emit_receipt(&sandbox::probe(None, timeout, engine))
+            emit_receipt(&sandbox::probe(None, timeout, engine, None))
         }
         Commands::Inspect {
             project,
+            rows,
             timeout,
             engine,
-        } => emit_receipt(&sandbox::probe(Some(project), timeout, engine)),
+        } => emit_receipt(&sandbox::probe(Some(project), timeout, engine, rows)),
+        Commands::Compose { plan, output } => emit_receipt(&compose::run(plan, output)),
         Commands::Calibrate {
             calibration,
             mut output,
@@ -863,6 +875,7 @@ fn handle_audit(
         "diag1",
         width_mm,
         expect_layers,
+        None,
     ) {
         Ok(env) => {
             if env.status == "fail" || env.status == "incomplete" {

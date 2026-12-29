@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 import ast
 import hashlib
 import sys
@@ -100,7 +99,6 @@ def _write_receipt(path, payload):
 
 
 def _backend(request, rec):
-    """按版本和有效接口选择后端，开始执行后不切换。"""
     import PyOrigin
     version = float(PyOrigin.LT_get_var("@V"))
     rec["origin_version"] = version
@@ -127,8 +125,6 @@ def _backend(request, rec):
 
 
 def _render(job, rec, reset):
-    """每个工程以独立命名空间执行，复用同一私有 Origin 进程。"""
-
     run_id = job["run_id"]
     script_path = job["script_file"]
     out_dir = job["out_dir"]
@@ -155,6 +151,12 @@ def _render(job, rec, reset):
         return
 
     rec["private_instance"] = True
+
+    def checkpoint(phase):
+        owner = str(Path(job["receipt_path"]).with_suffix(".owner"))
+        _write_receipt(owner, dict(run_id=run_id, pid=rec["pid"], private_instance=True, phase=phase))
+
+    checkpoint("prepare")
     if job.get("source_file"):
         data = Path(job["source_file"]).read_bytes()
         if hashlib.sha256(data).hexdigest() != job["source_sha256"]:
@@ -172,16 +174,17 @@ def _render(job, rec, reset):
     expected = expected_display = verify_saved = None
 
     def export_graph(gp, width=2400, *, columns=None, display=None, verify=None, intervals=None):
-        """保存可编辑工程和同名 PNG、PDF、SVG。"""
         nonlocal expected, expected_display, verify_saved
         verify_saved = verify
         expected, expected_display = columns, display
+        checkpoint("save")
         gp.activate()
         stem = Path(out_dir) / base_name
         if not op.save(str(stem) + ".opju"):
             raise RuntimeError("op.save failed")
         for ext in ("png", "pdf", "svg"):
             path = str(stem) + "." + ext
+            checkpoint("export_" + ext)
             gp.save_fig(path, width=width if ext == "png" else 0)
             if not Path(path).is_file():
                 raise RuntimeError(f"Origin did not export {ext}")
@@ -191,7 +194,6 @@ def _render(job, rec, reset):
             rec["error_code"] = None
 
     def describe_project():
-        """从重开的工程读取结构，不把单元格值写入回执。"""
         rec["sheets"] = [
             dict(book=book.name, sheet=ws.name, rows=ws.rows, columns=ws.cols)
             for book in op.pages("w") for ws in book
@@ -216,10 +218,16 @@ def _render(job, rec, reset):
             raise RuntimeError("Origin did not provide an empty project between jobs")
         if job["probe"]:
             if job["project"]:
+                checkpoint("inspect")
                 if not op.open(job["project"], readonly=True):
                     raise RuntimeError("Origin could not open this project")
                 describe_project()
                 rec["graphs"] = _project_graphs(op)
+                if job.get("sample_rows"):
+                    if rec["engine"] != "originpro":
+                        rec["error_code"] = "engine_unavailable"
+                        raise RuntimeError("Cell readback requires originpro")
+                    rec["verification"] = _sample_tables(op, job["sample_rows"])
             rec["ok"] = True
             return
 
@@ -241,6 +249,7 @@ def _render(job, rec, reset):
             "ORIGIN2027_BASE_NAME": base_name,
         }
         compiled = compile(src, script_path, "exec")
+        checkpoint("render")
         exec(compiled, ns, ns)
 
         rec["windows_after"] = _count_windows(op)
@@ -252,15 +261,17 @@ def _render(job, rec, reset):
         rec["layer_frames_pct"] = _collect_layer_frames(op)
         project = Path(out_dir) / (base_name + ".opju")
         if project.is_file():
+            checkpoint("reopen")
             if not op.open(str(project), readonly=True):
                 raise RuntimeError("Origin could not reopen the exported OPJU")
+            checkpoint("verify")
             rec["reopened"] = _count_windows(op)
             describe_project()
+            rec["graphs"] = _project_graphs(op)
             if verify_saved is not None:
                 rec["error_code"] = "verification_failed"
                 rec.setdefault("verification", {}).update(verify_saved())
                 rec["verified_rows"] = rec["verification"].get("verified_rows")
-                rec["graphs"] = _project_graphs(op)
                 rec["error_code"] = None
             if expected is not None:
                 book = next(op.pages("w"))
@@ -300,7 +311,6 @@ def _render(job, rec, reset):
             rec["windows_after"] = _count_windows(op)
 
 def _main():
-    """批次中遇错立即停止，顶层回执始终带有运行标识与进程归属。"""
     with open(JOB_PATH, "r", encoding="utf-8") as fh:
         job = json.load(fh)
     rec = {}
@@ -314,7 +324,6 @@ def _main():
                     rec["error_message"] = f'{item["base_name"]}: {rec["error_message"]}'
                     return
                 done.append(dict(rec, base_name=item["base_name"]))
-                # 释放脚本全局命名空间及 Python 和 COM 的循环引用。
                 import gc
                 gc.collect()
             rec["items"] = done
