@@ -1,0 +1,50 @@
+[package]
+name = "origin2027"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[[bin]]
+name = "origin2027"
+path = "src/main.rs"
+
+[dependencies]
+windows = { version = "=0.62.1", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Registry",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_SystemServices",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Media_Audio",
+] }
+windows-core = "=0.62.1"
+clap = { version = "=4.6.10", default-features = false, features = [
+    "std",
+    "derive",
+    "help",
+    "usage",
+    "error-context",
+] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+png = "=0.18.1"
+roxmltree = "=0.20.0"
+ttf-parser = { version = "=0.25.1", default-features = false, features = ["std"] }
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+sha2 = "=0.10.9"
+csv = "=1.4.0"
+tempfile = "=3.27.0"
+
+[profile.release]
+strip = true
+opt-level = 3
+lto = "thin"

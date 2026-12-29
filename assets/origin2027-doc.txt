@@ -1,0 +1,49 @@
+[plots]
+OriginPro 2027 · originpro 1.1.15
+gl.add_plot(obj, coly=-1, colx=-1, colz=-1, type='?', colyerr=-1, colxerr=-1)
+工作表的非负整数列索引从 0 开始。colx="#" 表示行号。
+type="l" 即 "line"（200），type="s" 即 "scatter"（201）。
+type="y" 即 "linesymbol"（202），type="c" 即 "column"（203）。
+"?" 为模板自动类型（230），"contour" 为 226。整数直接传给底层。
+字符串区分大小写。没有 "ls" 键。添加失败可能返回 None。
+
+[symbols]
+Plot.symbol_kind 对应 symbol.kind。内置几何形状中，0 无符号，1 方形，2 圆形，3 上三角形，4 下三角形，5 菱形。
+Plot.symbol_interior 对应 symbol.interior。普通几何符号为 0=solid，1=open，2=dot center，3=hollow。
+0 无符号属于 kind。此版本 Python 注释的 interior 编号与 LabTalk -kf 不一致。
+
+[layers]
+gp[0] 为首层。LabTalk 的 page.active 从 1 开始。gp.add_layer(type=0) 返回新增图层。
+layer.unit = 1 表示 % of Page。Python 属性入口为 gl.set_int("unit", 1)。
+同次改大小和位置时，先写 width、height，再写 left、top，以免旧大小和新位置组合触发越界提示。
+四个量可用 gl.set_float(name, value) 写入，gl.get_float(name) 读回。每个中间状态都要合法。
+PAN4 是多面板模板。需要独立修改时须检查层链接、编组与共同编辑状态，避免受模板约束。gl.group() 操作的是数据曲线分组。
+
+[text]
+LabTalk 在当前图页或活动层解析属性。page.font$ 为样例中使用的页字体字符串，实际生效范围须读回核对。
+xb.text$ 为下方 X 轴标题，yl.text$ 为左侧 Y 轴标题。
+\f:SimSun(...) 与 \f:Times New Roman(...) 指定括号内字体，\i(...) 表示斜体，\-(...) 表示下标。
+Python 原始字符串保留反斜杠。普通字符串中单个 LabTalk 反斜杠写作 \\。
+
+[objects]
+gl.add_label(text, x=None, y=None) 初设 attach=0，写入左、上位置 x1、y1。
+gl.add_line(x1, y1, x2, y2) 初设 attach=2，写入两个端点。创建失败均可能返回 None。
+gl.label("Legend") 取已有图例，不存在时返回 None。对象可用 get_int("attach") 读取、set_int("attach", value) 设置。
+attach=0 为 Layer Frame，随图层框架，单独改轴范围时相对框架位置不变。
+attach=1 为 Page。attach=2 为 Layer & Scales，绑定轴刻度，轴范围改变会影响显示位置。
+attach 控制附着关系。x1、y1 等点坐标使用轴坐标，不能从 attach=0 推导出百分比单位。
+
+[export]
+gp.save_fig(path, width=...) 由 .png 扩展名选择 PNG，正整数 width 的单位是像素。成功返回导出路径，失败可为空串。
+以下为两个独立的 LabTalk 调用，作用于活动图页。path:= 指目录，filename:= 指不含扩展名的纯文件名，完整路径不能仅靠 filename:= 传递：
+expGraph type:=pdf path:="..." filename:="..." overwrite:=replace;
+expGraph type:=svg path:="..." filename:="..." overwrite:=replace;
+op.save(path) 保存当前工程并返回布尔值。调用后须核对实际文件和目标路径。
+run-py 中 ORIGIN2027_OUT_DIR 指本次临时目录，ORIGIN2027_DEST_DIR 指最终目录。仅发布与 ORIGIN2027_BASE_NAME 同名的 .opju/.png/.pdf/.svg 文件。
+
+[project]
+Learning Edition 每工程最多可访问 12 个窗口，包括工作簿、矩阵簿、图页、Layout、图片与 Notes。子表和图层不单独占窗口。
+op.pages() 返回生成器，封装类型有限，不能单独用作完整许可计数。
+plot 和 run-py 使用独立的 Origin.Application 实例，不清空桌面工程。仅执行可信脚本。
+Origin 内置 Python 使用 op.open(path, readonly=True) 重开项目，inspect 返回工作表与曲线数。
+脚本建图后调用 export_graph(gp) 即可生成同名 OPJU、PNG、PDF、SVG。导出目录或文件名冲突时请换新名称。

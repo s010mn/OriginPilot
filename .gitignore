@@ -1,0 +1,9 @@
+/target/
+/dist/
+/.audit/
+/out/
+*.exe
+*.opju
+*.opj
+*.log
+__pycache__/

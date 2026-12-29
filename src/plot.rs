@@ -1,0 +1,373 @@
+//! 读取 CSV，在接触 Origin 之前确定选列、标签与绘图数据。
+
+use crate::types::Receipt;
+use csv::{ReaderBuilder, StringRecord, Trim};
+use serde_json::{Value, json};
+use std::{collections::HashSet, fs::File, io, io::Read, path::PathBuf};
+
+#[derive(Debug, clap::Args)]
+pub struct PlotArgs {
+    /// 带表头的 UTF-8 逗号分隔文件，允许 BOM。
+    #[arg(value_name = "CSV")]
+    pub csv: PathBuf,
+    /// X 列，优先按表头匹配，其次从 0 开始编号，默认第一列。
+    #[arg(long, value_name = "COLUMN")]
+    x: Option<String>,
+    /// 一个或多个 Y 列，默认使用 X 以外的所有列。
+    #[arg(long, num_args = 1.., value_name = "COLUMN")]
+    y: Vec<String>,
+    #[arg(long, value_enum, default_value = "line")]
+    kind: PlotKind,
+    /// X 轴标题，默认使用 X 列名。
+    #[arg(long)]
+    xlabel: Option<String>,
+    /// Y 轴标题，默认使用单列名，多列时使用 Value。
+    #[arg(long)]
+    ylabel: Option<String>,
+    /// 只在本机检查 CSV 并返回绘图参数，不连接 Origin。
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum PlotKind {
+    Line,
+    Scatter,
+    LineSymbol,
+    Column,
+}
+
+#[derive(Debug)]
+pub struct PreparedPlot {
+    pub script: String,
+    pub summary: Value,
+}
+
+const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
+
+enum QuoteState {
+    FieldStart,
+    BareField,
+    QuotedField,
+    AfterQuote,
+}
+
+struct CheckedCsv<R> {
+    source: R,
+    state: QuoteState,
+    bom_remaining: &'static [u8],
+}
+
+impl<R: Read> Read for CheckedCsv<R> {
+    /// 透传原始字节，在到达文件末尾时拒绝未闭合的引号字段。
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use QuoteState::*;
+
+        let len = self.source.read(buf)?;
+        for &byte in &buf[..len] {
+            if let Some((&first, rest)) = self.bom_remaining.split_first() {
+                if byte == first {
+                    self.bom_remaining = rest;
+                    continue;
+                }
+                // BOM 前缀未匹配完整时, 已读字节属于普通字段。
+                if self.bom_remaining.len() < UTF8_BOM.len() {
+                    self.state = BareField;
+                }
+                self.bom_remaining = &[];
+            }
+            self.state = match (&self.state, byte) {
+                (FieldStart | AfterQuote, b'"') => QuotedField,
+                (QuotedField, b'"') => AfterQuote,
+                (QuotedField, _) => QuotedField,
+                (_, b',' | b'\r' | b'\n') => FieldStart,
+                _ => BareField,
+            };
+        }
+        if len == 0 && !buf.is_empty() && matches!(self.state, QuotedField) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "CSV ends with an unterminated quoted field",
+            ));
+        }
+        Ok(len)
+    }
+}
+
+fn invalid(code: &str, message: impl Into<String>, hint: &str) -> Box<Receipt> {
+    Box::new(Receipt::err(Some("plot"), 2, code, "csv", message, hint))
+}
+
+fn csv_error(err: csv::Error) -> Box<Receipt> {
+    let message = match err.kind() {
+        csv::ErrorKind::UnequalLengths {
+            expected_len, len, ..
+        } => {
+            format!("expected {expected_len} fields, found {len}")
+        }
+        csv::ErrorKind::Utf8 { .. } => "CSV is not valid UTF-8".to_owned(),
+        _ => err.to_string(),
+    };
+    let mut receipt = invalid(
+        "invalid_csv",
+        message,
+        "use UTF-8 CSV with closed quotes and equal row lengths",
+    );
+    if let Some(detail) = &mut receipt.detail {
+        detail.line = err.position().map(row_number);
+    }
+    receipt
+}
+
+// CRLF 下 csv 可能把记录起点标在上一行。按逻辑记录计数，表头为第 1 行。
+fn row_number(position: &csv::Position) -> u64 {
+    position.record() + 1
+}
+
+fn resolve(headers: &StringRecord, selector: &str) -> Result<usize, Box<Receipt>> {
+    headers
+        .iter()
+        .position(|h| h == selector)
+        .or_else(|| {
+            selector
+                .parse::<usize>()
+                .ok()
+                .filter(|&i| i < headers.len())
+        })
+        .ok_or_else(|| {
+            invalid(
+                "unknown_column",
+                format!("no column {selector:?}"),
+                "use a header name or zero-based index",
+            )
+        })
+}
+
+fn selected(args: &PlotArgs, headers: &StringRecord) -> Result<Vec<usize>, Box<Receipt>> {
+    let mut names = HashSet::new();
+    if headers.len() < 2
+        || headers
+            .iter()
+            .any(|h| h.is_empty() || h.contains('\0') || !names.insert(h))
+    {
+        return Err(invalid(
+            "invalid_header",
+            "expected at least two distinct, non-empty column names",
+            "give each column a unique header",
+        ));
+    }
+    let x = args
+        .x
+        .as_deref()
+        .map(|s| resolve(headers, s))
+        .transpose()?
+        .unwrap_or(0);
+    let mut indices = vec![x];
+    if args.y.is_empty() {
+        indices.extend((0..headers.len()).filter(|&i| i != x));
+    } else {
+        for name in &args.y {
+            let y = resolve(headers, name)?;
+            if indices.contains(&y) {
+                return Err(invalid(
+                    "duplicate_column",
+                    format!("column {name:?} selected twice"),
+                    "choose distinct X and Y columns",
+                ));
+            }
+            indices.push(y);
+        }
+    }
+    Ok(indices)
+}
+
+pub fn prepare(args: &PlotArgs) -> Result<PreparedPlot, Box<Receipt>> {
+    let file = File::open(&args.csv).map_err(|err| {
+        invalid(
+            "csv_open",
+            format!("cannot read {}: {err}", args.csv.display()),
+            "check the CSV path and permissions",
+        )
+    })?;
+    read_plot(args, file)
+}
+
+fn read_plot(args: &PlotArgs, input: impl Read) -> Result<PreparedPlot, Box<Receipt>> {
+    let input = CheckedCsv {
+        source: input,
+        state: QuoteState::FieldStart,
+        bom_remaining: UTF8_BOM,
+    };
+    let mut reader = ReaderBuilder::new().trim(Trim::All).from_reader(input);
+    let headers = reader.headers().map_err(csv_error)?.clone();
+    let indices = selected(args, &headers)?;
+    let mut columns = vec![Vec::new(); indices.len()];
+    for record in reader.records() {
+        let record = record.map_err(csv_error)?;
+        for (&index, column) in indices.iter().zip(&mut columns) {
+            let Some(value) = record[index].parse::<f64>().ok().filter(|n| n.is_finite()) else {
+                let mut receipt = invalid(
+                    "invalid_number",
+                    format!("expected a finite number in column {:?}", &headers[index]),
+                    "Check the source value or select numeric columns with --x and --y. Do not silently fill missing data.",
+                );
+                if let Some(detail) = &mut receipt.detail {
+                    detail.line = record.position().map(row_number);
+                    detail.column = Some(index as u64 + 1);
+                }
+                return Err(receipt);
+            };
+            column.push(value);
+        }
+    }
+    let rows = columns[0].len();
+    if rows == 0 {
+        return Err(invalid(
+            "empty_csv",
+            "CSV contains no data rows",
+            "add numeric rows below the header",
+        ));
+    }
+    if rows < 2 && matches!(args.kind, PlotKind::Line) {
+        return Err(invalid(
+            "too_few_rows",
+            "A line needs at least two points",
+            "Use --kind scatter for one row",
+        ));
+    }
+    let x = &headers[indices[0]];
+    let y: Vec<_> = indices[1..].iter().map(|&i| &headers[i]).collect();
+    let summary = json!({
+        "rows": rows, "kind": args.kind, "x": x, "y": y,
+        "xlabel": args.xlabel.as_deref().unwrap_or(x),
+        "ylabel": args.ylabel.as_deref().unwrap_or(if y.len() == 1 {y[0]} else {"Value"}),
+    });
+    // 先把数据序列化为 JSON，再把整段 JSON 编码成单个字符串字面量。
+    let data = serde_json::to_string(&(&summary, &columns)).expect("serializable plot data");
+    let script = format!(
+        "{}\ndraw_plot(*json.loads({}))\n",
+        include_str!("../assets/plot.py"),
+        Value::String(data)
+    );
+    Ok(PreparedPlot { script, summary })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Command {
+        #[command(flatten)]
+        plot: PlotArgs,
+    }
+
+    fn args(options: &[&str]) -> PlotArgs {
+        Command::parse_from(["plot", "examples/demo.csv"].iter().chain(options)).plot
+    }
+
+    #[test]
+    fn demo_defaults_to_first_column_against_the_rest() {
+        let args = args(&["--dry-run"]);
+        assert!(args.dry_run);
+        let result = prepare(&args).unwrap();
+        assert_eq!(
+            result.summary,
+            json!({
+                "rows": 9, "kind": "line", "x": "time", "y": ["reference", "response"],
+                "xlabel": "time", "ylabel": "Value"
+            })
+        );
+        crate::sandbox::fast_precheck_python(&result.script).unwrap();
+    }
+
+    #[test]
+    fn preserves_order_and_quoted_names_while_ignoring_text_columns() {
+        let args = args(&[
+            "--x",
+            "时间",
+            "--y",
+            "3",
+            "A,B",
+            "--kind",
+            "line-symbol",
+            "--ylabel",
+            "量值",
+        ]);
+        let csv = "\u{feff}备注,时间,\"A,B\",B\r\n文本,2,3.5,1e-3\r\n第二行,3,2,7";
+        let result = read_plot(&args, csv.as_bytes()).unwrap();
+        assert_eq!(
+            result.summary,
+            json!({
+                "rows": 2, "kind": "line-symbol", "x": "时间", "y": ["B", "A,B"],
+                "xlabel": "时间", "ylabel": "量值"
+            })
+        );
+    }
+
+    #[test]
+    fn treats_python_like_titles_as_data() {
+        let title = "\")); exec('bad')\n#\\";
+        let result = prepare(&args(&["--xlabel", title, "--y", "1"])).unwrap();
+        assert_eq!(result.summary["xlabel"], title);
+        assert_eq!(result.summary["ylabel"], "reference");
+        crate::sandbox::fast_precheck_python(&result.script).unwrap();
+    }
+
+    #[test]
+    fn reports_original_csv_location_for_invalid_numbers() {
+        for newline in ["\n", "\r\n"] {
+            for value in ["", "NaN", "inf", "1e400", "missing"] {
+                let csv = format!("x,y,z{newline}0,1,2{newline}1,2,{value}");
+                let err = read_plot(&args(&["--y", "z"]), csv.as_bytes()).unwrap_err();
+                assert_eq!(err.error.as_deref(), Some("invalid_number"));
+                let detail = err.detail.unwrap();
+                assert_eq!((detail.line, detail.column), (Some(3), Some(3)));
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_or_missing_columns_and_incomplete_rows() {
+        for (csv, options, code) in [
+            ("x,x\n0,1", vec![], "invalid_header"),
+            ("x, \n0,1", vec![], "invalid_header"),
+            ("x,y\n", vec![], "empty_csv"),
+            ("x,y\n1", vec![], "invalid_csv"),
+            ("x,y\n0,1", vec!["--y", "x"], "duplicate_column"),
+            ("x,y\n0,1", vec!["--y", "1", "y"], "duplicate_column"),
+            ("x,y\n0,1", vec!["--x", "2"], "unknown_column"),
+        ] {
+            let err = read_plot(&args(&options), csv.as_bytes()).unwrap_err();
+            assert_eq!(err.error.as_deref(), Some(code));
+            assert_eq!(err.exit_code, 2);
+        }
+    }
+
+    #[test]
+    fn rejects_unterminated_quotes_while_accepting_multiline_and_escaped_quotes() {
+        let args = args(&["--y", "y"]);
+        for newline in ["\n", "\r\n"] {
+            for bom in ["", "\u{feff}"] {
+                let prefix = format!(
+                    "{bom}\"x\",note,y{newline}0,\"first{newline}line \"\"one\"\"\",1{newline}2,last,"
+                );
+                let valid = format!("{prefix}\"3\"");
+                assert_eq!(
+                    read_plot(&args, valid.as_bytes()).unwrap().summary["rows"],
+                    2
+                );
+
+                let invalid = format!("{prefix}\"3");
+                let err = read_plot(&args, invalid.as_bytes()).unwrap_err();
+                assert_eq!(err.exit_code, 2);
+                assert_eq!(err.error.as_deref(), Some("invalid_csv"));
+                let detail = err.detail.unwrap();
+                assert_eq!(detail.stage, "csv");
+                assert!(detail.message.contains("unterminated quoted field"));
+            }
+        }
+    }
+}

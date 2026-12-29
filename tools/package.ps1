@@ -1,0 +1,22 @@
+#requires -Version 7.0
+param([string]$Destination = "$PSScriptRoot\..\dist")
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$exe = Join-Path $root 'target\release\origin2027.exe'
+$versionLine = & $exe --version
+if ($LASTEXITCODE -ne 0 -or $versionLine -notmatch '^origin2027 ([0-9.]+)$') { throw "Unexpected version $versionLine" }
+$name = "OriginPilot-$($Matches[1])-windows-x64"
+$stage = Join-Path $Destination $name
+$zip = "$stage.zip"
+if ((Test-Path -LiteralPath $stage) -or (Test-Path -LiteralPath $zip) -or (Test-Path -LiteralPath "$zip.sha256")) { throw 'Choose a fresh package directory.' }
+New-Item -ItemType Directory -Path $stage | Out-Null
+Copy-Item -LiteralPath $exe -Destination $stage
+foreach ($item in @('README.md','CHANGELOG.md','docs\COMPARISON.md','docs\demo.png','docs\comparison.png','examples\demo.csv','examples\curve.py','skills\originpilot\SKILL.md','skills\originpilot\agents\openai.yaml','tools\smoke.ps1','tools\benchmark.ps1')) {
+    $target = Join-Path $stage $item
+    New-Item -Force -ItemType Directory -Path (Split-Path -Parent $target) | Out-Null
+    Copy-Item -LiteralPath (Join-Path $root $item) -Destination $target
+}
+Compress-Archive -LiteralPath $stage -DestinationPath $zip -CompressionLevel Optimal
+$hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+"$hash  $name.zip" | Set-Content -Encoding ascii -LiteralPath "$zip.sha256"
+Get-Item -LiteralPath $zip,"$zip.sha256" | Select-Object FullName,Length
