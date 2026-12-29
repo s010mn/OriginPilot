@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
-SOURCE = "\n".join((ASSETS / f).read_text(encoding="utf-8") for f in ("legacy.py", "runner.py"))
+SOURCE = "\n".join((ASSETS / f).read_text(encoding="utf-8") for f in ("legacy.py", "intervals.py", "figures.py", "runner.py"))
 SCOPE = {"__MODULES__": [], "__JOB_JSON__": ""}
 exec(compile(SOURCE.rsplit("\n_main()", 1)[0], "wrapper.py", "exec"), SCOPE)
 
@@ -26,7 +26,7 @@ class EngineTests(unittest.TestCase):
         return self.rec["engine"]
 
     def test_python37_grammar(self):
-        for source in (SOURCE, (ASSETS / "plot.py").read_text(encoding="utf-8")):
+        for source in (SOURCE, *((ASSETS / name).read_text(encoding="utf-8") for name in ("plot.py", "calibrate.py", "revise.py"))):
             ast.parse(source, feature_version=(3, 7))
 
     def test_versions_and_b_releases(self):

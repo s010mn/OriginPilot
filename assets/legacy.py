@@ -137,11 +137,13 @@ class _LegacyLayer:
     def plot_list(self):
         return list(self.layer.GetDataPlots())
 
-    def add_plot(self, sheet, coly, colx, type):
+    def add_plot(self, sheet, coly, colx, type, colyerr=None):
         # Older PyOrigin builds accept DataRange but lack AddPlotFromString.
         data = self.po.NewDataRange()
         for axis, col in (("X", colx), ("Y", coly)):
             data.Add(axis, sheet.sheet, 0, col, -1, col)
+        if colyerr is not None:
+            data.Add("ED", sheet.sheet, 0, colyerr, -1, colyerr)
         plot_id = {"l": 200, "s": 201, "y": 202, "c": 203}[type]
         plot = self.layer.AddPlot(data, plot_id)
         if plot is not None:
@@ -152,6 +154,10 @@ class _LegacyLayer:
 
     def rescale(self):
         self.lt_exec("layer -a;")
+
+    @property
+    def xlim(self):
+        return tuple(self.get_float("x." + key) for key in ("from", "to", "inc"))
 
     @property
     def ylim(self):

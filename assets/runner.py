@@ -169,11 +169,12 @@ def _render(job, rec, reset):
         return
 
 
-    expected = expected_display = None
+    expected = expected_display = verify_saved = None
 
-    def export_graph(gp, width=2400, *, columns=None, display=None):
+    def export_graph(gp, width=2400, *, columns=None, display=None, verify=None, intervals=None):
         """保存可编辑工程和同名 PNG、PDF、SVG。"""
-        nonlocal expected, expected_display
+        nonlocal expected, expected_display, verify_saved
+        verify_saved = verify
         expected, expected_display = columns, display
         gp.activate()
         stem = Path(out_dir) / base_name
@@ -184,6 +185,10 @@ def _render(job, rec, reset):
             gp.save_fig(path, width=width if ext == "png" else 0)
             if not Path(path).is_file():
                 raise RuntimeError(f"Origin did not export {ext}")
+        if intervals is not None:
+            rec["error_code"] = "verification_failed"
+            rec["verification"] = {"error_bars": _verify_intervals(str(stem) + ".svg", gp[0], *intervals)}
+            rec["error_code"] = None
 
     def describe_project():
         """从重开的工程读取结构，不把单元格值写入回执。"""
@@ -195,6 +200,9 @@ def _render(job, rec, reset):
 
     try:
         op = _backend(job["engine"], rec)
+        if script_path == "<figure>" and rec["engine"] != "originpro":
+            rec["error_code"] = "engine_unavailable"
+            raise RuntimeError("This operation needs the originpro package")
         if reset:
             op.new()
         rec["windows_before"] = _count_windows(op)
@@ -211,6 +219,7 @@ def _render(job, rec, reset):
                 if not op.open(job["project"], readonly=True):
                     raise RuntimeError("Origin could not open this project")
                 describe_project()
+                rec["graphs"] = _project_graphs(op)
             rec["ok"] = True
             return
 
@@ -224,6 +233,8 @@ def _render(job, rec, reset):
             "__name__": "__main__",
             "__file__": script_path,
             "op": op,
+            "graph_info": _graph_info,
+            "set_axis_text": _axis_title,
             "export_graph": export_graph,
             "ORIGIN2027_OUT_DIR": out_dir,
             "ORIGIN2027_DEST_DIR": job["destination"],
@@ -245,6 +256,12 @@ def _render(job, rec, reset):
                 raise RuntimeError("Origin could not reopen the exported OPJU")
             rec["reopened"] = _count_windows(op)
             describe_project()
+            if verify_saved is not None:
+                rec["error_code"] = "verification_failed"
+                rec.setdefault("verification", {}).update(verify_saved())
+                rec["verified_rows"] = rec["verification"].get("verified_rows")
+                rec["graphs"] = _project_graphs(op)
+                rec["error_code"] = None
             if expected is not None:
                 book = next(op.pages("w"))
                 ws = book[0]
@@ -271,7 +288,7 @@ def _render(job, rec, reset):
         rec["column"] = exc.offset
         rec["traceback"] = traceback.format_exc()
     except BaseException as exc:
-        rec["error_code"] = rec.get("error_code") or "python_exception"
+        rec["error_code"] = rec.get("error_code") or ("target_not_found" if isinstance(exc, LookupError) and script_path == "<figure>" else "python_exception")
         rec["error_message"] = f"{type(exc).__name__}: {exc}"
         tb = exc.__traceback__
         while tb is not None:

@@ -1,9 +1,11 @@
 mod audit;
 mod batch;
+mod calibrate;
 mod com;
 mod envelope;
 mod gate;
 mod plot;
+mod revise;
 mod sandbox;
 mod scan;
 mod types;
@@ -83,6 +85,23 @@ enum Commands {
         /// 记录并复用同一绘图请求。仅在四个文件校验均通过时跳过 Origin。
         #[arg(long)]
         reuse: bool,
+        #[command(flatten)]
+        output: Output,
+    },
+    /// 标定图。上层为逐点误差棒和非加权线性拟合，下层为带符号残差和零线。
+    Calibrate {
+        #[command(flatten)]
+        calibration: calibrate::Args,
+        /// 校验数据和所有文件一致后复用以前的标定图。
+        #[arg(long)]
+        reuse: bool,
+        #[command(flatten)]
+        output: Output,
+    },
+    /// 在可信 OPJU 副本中修改指定图层，保存为新工程并核验。
+    Revise {
+        #[command(flatten)]
+        change: revise::Args,
         #[command(flatten)]
         output: Output,
     },
@@ -241,7 +260,7 @@ fn main() {
                         "usage",
                         "args",
                         e.to_string().trim().to_owned(),
-                        "run 'origin2027 --help' for supported subcommands: doctor, plot, batch, inspect, run-py, scan, audit, status, dismiss, doc, lt",
+                        "run 'origin2027 --help' for supported subcommands: doctor, plot, calibrate, revise, batch, inspect, run-py, scan, audit, status, dismiss, doc, lt",
                     );
                     std::process::exit(emit_receipt(&r));
                 }
@@ -256,7 +275,7 @@ fn main() {
             "usage",
             "args",
             "missing subcommand",
-            "use one of: doctor, plot, batch, inspect, run-py, scan, audit, status, dismiss, doc, lt",
+            "use one of: doctor, plot, calibrate, revise, batch, inspect, run-py, scan, audit, status, dismiss, doc, lt",
         );
         std::process::exit(emit_receipt(&r));
     };
@@ -283,6 +302,45 @@ fn main() {
             timeout,
             engine,
         } => emit_receipt(&sandbox::probe(Some(project), timeout, engine)),
+        Commands::Calibrate {
+            calibration,
+            mut output,
+            reuse,
+        } => {
+            output.expect_layers.get_or_insert(2);
+            let mut r = match calibrate::prepare(&calibration) {
+                Err(err) => *err,
+                Ok(_) if output.expect_layers != Some(2) => Receipt::err(
+                    Some("calibrate"),
+                    2,
+                    "invalid_layers",
+                    "admit",
+                    "A calibration always has two layers",
+                    "Omit --expect-layers or set it to 2",
+                ),
+                Ok(plan) if calibration.dry_run => match output.validate() {
+                    Ok(()) => Receipt::ok(
+                        "calibrate",
+                        Some(serde_json::json!({"dry_run":true,"calibration":plan.summary})),
+                    ),
+                    Err(err) => *err,
+                },
+                Ok(plan) => {
+                    let mut r = sandbox::render(
+                        sandbox::Source::Figure(plan.script, reuse),
+                        &output,
+                        false,
+                    );
+                    if let Some(result) = r.result.as_mut() {
+                        result["calibration"] = plan.summary;
+                    }
+                    r
+                }
+            };
+            r.command = Some("calibrate".into());
+            emit_receipt(&r)
+        }
+        Commands::Revise { change, output } => emit_receipt(&revise::run(change, output)),
         Commands::Batch(args) => emit_receipt(&batch::run(args)),
         Commands::Plot {
             plot,

@@ -3,7 +3,13 @@
 use crate::types::Receipt;
 use csv::{ReaderBuilder, StringRecord, Trim};
 use serde_json::{Value, json};
-use std::{collections::HashSet, fs::File, io, io::Read, path::PathBuf};
+use std::{
+    collections::HashSet,
+    fs::File,
+    io,
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 #[derive(Debug, clap::Args, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,6 +24,10 @@ pub struct PlotArgs {
     #[arg(long, num_args = 1.., value_name = "COLUMN")]
     #[serde(default)]
     y: Vec<String>,
+    /// 逐点对称 Y 误差。按 --y 的顺序指定配对列，用于 scatter 或 line-symbol。
+    #[arg(long,num_args=1..,value_name="COLUMN")]
+    #[serde(default)]
+    yerr: Vec<String>,
     #[arg(long, value_enum, default_value = "line")]
     #[serde(default)]
     kind: PlotKind,
@@ -191,7 +201,11 @@ fn resolve(headers: &StringRecord, selector: &str) -> Result<usize, Box<Receipt>
         })
 }
 
-fn selected(args: &PlotArgs, headers: &StringRecord) -> Result<Vec<usize>, Box<Receipt>> {
+fn selected(
+    x: Option<&str>,
+    y: &[String],
+    headers: &StringRecord,
+) -> Result<Vec<usize>, Box<Receipt>> {
     let mut names = HashSet::new();
     if headers.len() < 2
         || headers
@@ -204,17 +218,12 @@ fn selected(args: &PlotArgs, headers: &StringRecord) -> Result<Vec<usize>, Box<R
             "give each column a unique header",
         ));
     }
-    let x = args
-        .x
-        .as_deref()
-        .map(|s| resolve(headers, s))
-        .transpose()?
-        .unwrap_or(0);
+    let x = x.map(|s| resolve(headers, s)).transpose()?.unwrap_or(0);
     let mut indices = vec![x];
-    if args.y.is_empty() {
+    if y.is_empty() {
         indices.extend((0..headers.len()).filter(|&i| i != x));
     } else {
-        for name in &args.y {
+        for name in y {
             let y = resolve(headers, name)?;
             if indices.contains(&y) {
                 return Err(invalid(
@@ -229,27 +238,66 @@ fn selected(args: &PlotArgs, headers: &StringRecord) -> Result<Vec<usize>, Box<R
     Ok(indices)
 }
 
-pub fn prepare(args: &PlotArgs) -> Result<PreparedPlot, Box<Receipt>> {
-    let file = File::open(&args.csv).map_err(|err| {
+/// 各字段按选列顺序排列，indices 保留原始列号以供错误定位。
+pub(crate) struct CsvData {
+    pub names: Vec<String>,
+    pub indices: Vec<usize>,
+    pub columns: Vec<Vec<f64>>,
+}
+
+pub(crate) fn load_series(
+    path: &Path,
+    x: Option<&str>,
+    y: &[String],
+    yerr: &[String],
+) -> Result<CsvData, Box<Receipt>> {
+    if !yerr.is_empty() && yerr.len() != y.len() {
+        return Err(invalid(
+            "invalid_yerr",
+            "expected one uncertainty column per Y column",
+            "match the order of --y or omit --yerr",
+        ));
+    }
+    let selectors = [y, yerr].concat();
+    let data = load_csv(path, x, &selectors)?;
+    for i in data.columns.len() - yerr.len()..data.columns.len() {
+        if let Some(row) = data.columns[i].iter().position(|&v| v <= 0.0) {
+            let mut err = invalid(
+                "invalid_yerr",
+                format!(
+                    "expected positive uncertainty in column {:?}",
+                    data.names[i]
+                ),
+                "supply positive absolute uncertainties or omit --yerr",
+            );
+            if let Some(detail) = &mut err.detail {
+                detail.line = Some(row as u64 + 2);
+                detail.column = Some(data.indices[i] as u64 + 1);
+            }
+            return Err(err);
+        }
+    }
+    Ok(data)
+}
+
+fn load_csv(path: &Path, x: Option<&str>, y: &[String]) -> Result<CsvData, Box<Receipt>> {
+    let file = File::open(path).map_err(|err| {
         invalid(
             "csv_open",
-            format!("cannot read {}: {err}", args.csv.display()),
+            format!("cannot read {}: {err}", path.display()),
             "check the CSV path and permissions",
         )
     })?;
-    read_plot(args, file)
+    read_csv(file, x, y, MAX_CSV_BYTES, MAX_VALUES)
 }
 
-fn read_plot(args: &PlotArgs, input: impl Read) -> Result<PreparedPlot, Box<Receipt>> {
-    read_limited_plot(args, input, MAX_CSV_BYTES, MAX_VALUES)
-}
-
-fn read_limited_plot(
-    args: &PlotArgs,
+fn read_csv(
     input: impl Read,
+    x: Option<&str>,
+    y: &[String],
     max_bytes: usize,
     max_values: usize,
-) -> Result<PreparedPlot, Box<Receipt>> {
+) -> Result<CsvData, Box<Receipt>> {
     let input = CheckedCsv {
         source: input,
         state: QuoteState::FieldStart,
@@ -260,7 +308,7 @@ fn read_limited_plot(
     };
     let mut reader = ReaderBuilder::new().trim(Trim::All).from_reader(input);
     let headers = reader.headers().map_err(csv_error)?.clone();
-    let indices = selected(args, &headers)?;
+    let indices = selected(x, y, &headers)?;
     let max_rows = max_values / indices.len();
     let mut columns = vec![Vec::new(); indices.len()];
     for record in reader.records() {
@@ -288,14 +336,38 @@ fn read_limited_plot(
             column.push(value);
         }
     }
-    let rows = columns[0].len();
-    if rows == 0 {
+    if columns[0].is_empty() {
         return Err(invalid(
             "empty_csv",
             "CSV contains no data rows",
             "add numeric rows below the header",
         ));
     }
+    let names = indices.iter().map(|&i| headers[i].to_owned()).collect();
+    Ok(CsvData {
+        names,
+        indices,
+        columns,
+    })
+}
+
+pub fn prepare(args: &PlotArgs) -> Result<PreparedPlot, Box<Receipt>> {
+    if !args.yerr.is_empty() && !matches!(args.kind, PlotKind::Scatter | PlotKind::LineSymbol) {
+        return Err(invalid(
+            "invalid_yerr",
+            "Error bars require --kind scatter or line-symbol",
+            "For a regression and a residual panel use calibrate.",
+        ));
+    }
+    build_plot(
+        args,
+        load_series(&args.csv, args.x.as_deref(), &args.y, &args.yerr)?,
+    )
+}
+
+fn build_plot(args: &PlotArgs, data: CsvData) -> Result<PreparedPlot, Box<Receipt>> {
+    let CsvData { names, columns, .. } = data;
+    let rows = columns[0].len();
     if rows < 2 && matches!(args.kind, PlotKind::Line) {
         return Err(invalid(
             "too_few_rows",
@@ -303,13 +375,16 @@ fn read_limited_plot(
             "Use --kind scatter for one row",
         ));
     }
-    let x = &headers[indices[0]];
-    let y: Vec<_> = indices[1..].iter().map(|&i| &headers[i]).collect();
+    let x = &names[0];
+    let (y, yerr) = names[1..].split_at(names.len() - 1 - args.yerr.len());
     let mut summary = json!({
         "rows": rows, "kind": args.kind, "x": x, "y": y,
         "xlabel": args.xlabel.as_deref().unwrap_or(x),
-        "ylabel": args.ylabel.as_deref().unwrap_or(if y.len() == 1 {y[0]} else {"Value"}),
+        "ylabel": args.ylabel.as_deref().unwrap_or(if y.len() == 1 {&y[0]} else {"Value"}),
     });
+    if !yerr.is_empty() {
+        summary["yerr"] = json!(yerr);
+    }
     let keep = if let Some(limit) = args.max_y_error {
         if !matches!(args.kind, PlotKind::Line) {
             return Err(invalid(
@@ -339,6 +414,20 @@ fn read_limited_plot(
 mod tests {
     use super::*;
     use clap::Parser;
+
+    fn read_plot(args: &PlotArgs, input: impl Read) -> Result<PreparedPlot, Box<Receipt>> {
+        read_limited_plot(args, input, MAX_CSV_BYTES, MAX_VALUES)
+    }
+
+    fn read_limited_plot(
+        args: &PlotArgs,
+        input: impl Read,
+        max_bytes: usize,
+        max_values: usize,
+    ) -> Result<PreparedPlot, Box<Receipt>> {
+        let data = read_csv(input, args.x.as_deref(), &args.y, max_bytes, max_values)?;
+        build_plot(args, data)
+    }
 
     #[derive(Parser)]
     struct Command {

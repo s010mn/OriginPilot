@@ -1,12 +1,12 @@
 # OriginPilot
 
-在 Windows 上把一份或多份 CSV 画成可编辑的 Origin 工程，同时交付 PNG、PDF 和 SVG。`plot` 和 `batch` 在后台独立实例中绘图，保存后只读重开 OPJU，逐列核对数值和曲线数。
+用 Windows 命令行操控实际的 OriginPro。用 CSV 制作标定图、误差棒和残差图，或在已有 OPJU 副本中修改指定图层。每次原生绘图得到可编辑的 OPJU、PNG、PDF 和 SVG，保存后重开工程核对。
 
-[下载 Windows x64 版](https://github.com/s010mn/OriginPilot/releases/latest) · [版本适配与实测范围](docs/COMPATIBILITY.md) · [给代理的操作说明](skills/originpilot/SKILL.md) · [同数据实测与竞品比较](docs/COMPARISON.md) · [更新记录](CHANGELOG.md)
+[下载 Windows x64 版](https://github.com/s010mn/OriginPilot/releases/latest) · [双面板科研图实测](docs/RESEARCH.md) · [版本支持范围](docs/COMPATIBILITY.md) · [代理操作说明](skills/originpilot/SKILL.md) · [其他项目对照](docs/COMPARISON.md) · [更新记录](CHANGELOG.md)
 
-![用随附 demo.csv 生成的两条曲线，右上方留出图例空间](docs/demo.png)
+![Origin 原生双面板标定图。上方为两组逐点误差棒与拟合线，下方为带符号残差](docs/calibration.png)
 
-批量处理时用 `batch`，只有整批通过才会发布。离线检查 10 张固定 PNG 的实测中位数为 124 毫秒，常驻时 50 毫秒。[测量条件、逐轮结果和复现脚本](docs/COMPARISON.md)同时列出早期较慢的一轮。
+[查看只改下图标题后的版本](docs/revision.png) · [下载同一份合成 CSV](examples/calibration.csv)
 
 ## 用示例画第一张图
 
@@ -22,6 +22,28 @@ $exe = (Resolve-Path .\originpilot.exe).Path
 ```
 
 在 `out` 下找到 `figure.opju`、`figure.png`、`figure.pdf`、`figure.svg`。示例绘图回执应包含 `"verified_rows":9` 和 `"plot_counts":[2]`。这代表同一图层中有两条曲线。打开 PNG 确认图例、刻度、单位和曲线。再次绘制时加 `--base-name figure2`，默认保留原文件。
+
+## 拟合、绘图、按指定图层改稿
+
+从解压目录运行。用随附的 13 行合成数据完成上图和改稿。一般使用只需 `calibrate` 和 `revise` 两条命令。两者都使用独立后台实例，要求 `originpro` 接口。只打开可信工程。
+
+```powershell
+$exe = (Resolve-Path .\originpilot.exe).Path
+$job = @('calibrate', '.\examples\calibration.csv', '--x', 'concentration',
+         '--y', 'A', 'B', '--yerr', 'A_sd', 'B_sd', '--xlabel', 'Concentration (mg/L)',
+         '--ylabel', 'Signal (mV)', '--residual-label', 'Residual (mV)',
+         '--out-dir', '.\initial', '--base-name', 'calibration')
+& $exe @job --dry-run
+if ($LASTEXITCODE) { throw 'Check the CSV and column names' }
+& $exe @job
+if ($LASTEXITCODE) { throw 'Check the calibration receipt' }
+& $exe revise .\initial\calibration.opju --layer 2 --ylabel 'Observed - fit (mV)' --out-dir .\revision --base-name revision
+```
+
+- `calibrate` 对 1 至 4 列响应分别做带截距的未加权最小二乘拟合。至少 3 行，X 和各响应均须有变化。重复测量保留原行。下图残差为实测值减去拟合值。误差棒按给出的正数画成上下对称的区间，不参与加权。
+- 实机用 Origin 重算斜率、截距、R²，与离线计算核对。OPJU 中的 `Calibration` 表保存选中的原始列、拟合值、残差和零线，`OLS` 表保存系数和 RMSE。**这些是静态列**，修改数据后请重新运行标定。
+- `inspect` 可查 `result.graphs`。多图页用 `--graph` 指定短名。图层和图内对象从 1 起计数，误差棒也占编号。改稿还可指定 `--xlabel`、`--xlim 0 12`、`--ylim -2 2` 或 `--plot 2 --color '#17795E'`。范围调整仅适用于线性轴。先核对回执中的 `result.verification`，再看图例、遮挡和文字。
+- 普通散点图和折线加符号图也支持 `--yerr`，列顺序与 `--y` 一致。批次清单中写 `"yerr":["A_sd","B_sd"]`。误差棒缺边或对不上输入值时不会发布结果。
 
 ## 导入自己的数据
 
@@ -106,17 +128,19 @@ if (!(Test-Path "$skills\originpilot")) { Copy-Item .\skills\originpilot $skills
 
 ## 开发与复核
 
-Windows x64、MSVC 工具链和 Rust 1.95。源码构建后用 `.\target\release\origin2027.exe`。CI 运行离线测试。后两项实机测试要求有授权的本地 Origin。
+Windows x64、MSVC 工具链和 Rust 1.95。源码构建后用 `.\target\release\origin2027.exe`。CI 运行离线测试。后三项实机测试要求有授权的本地 Origin。
 
 ```powershell
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 python tests/compatibility.py
+python tests/intervals.py
 cargo build --release --locked
 .\tools\package.ps1
 .\tools\smoke.ps1 -AllKinds
 .\tools\benchmark.ps1 -Trials 5
+.\tools\science.ps1 -Exe .\target\release\origin2027.exe
 ```
 
 解压版运行实机脚本时加 `-Exe .\origin2027.exe`。OriginPilot 是独立工具，未捆绑 OriginPro 或其许可证。

@@ -82,6 +82,12 @@ if ($probe.result.engine -eq 'originpro') {
     Test-OriginFiles $custom
     if (($custom.result.plot_counts -join ',') -ne '1') { throw 'Expected one curve' }
 }
+$errors = Invoke-OriginTest 0 @('plot',(Join-Path $examples 'calibration.csv'),'--kind','scatter',
+    '--x','concentration','--y','A','B','--yerr','A_sd','B_sd','--out-dir',$dir,'--base-name','errors')
+Test-OriginFiles $errors
+if ($errors.result.verified_rows -ne 13 -or $errors.result.plot_counts[0] -ne 4 -or
+    $errors.result.verification.error_bars.caps -ne 52) { throw 'Wrong Y-error binding' }
+Write-Output 'A/B uncertainty pairing and 52 caps OK'
 $bundle = Join-Path $dir '多图'
 $batchArgs = @('batch',(Join-Path $examples 'batch.json'),'--out-dir',$bundle,'--reuse')
 $plan = Invoke-OriginTest 0 ($batchArgs + '--dry-run')

@@ -272,6 +272,8 @@ struct WrapperReceipt {
     engine: Option<String>,
     compatibility: Option<String>,
     plot_counts: Option<Vec<usize>>,
+    graphs: Option<serde_json::Value>,
+    verification: Option<serde_json::Value>,
     sheets: Option<Vec<SheetInfo>>,
     verified_rows: Option<usize>,
     verified_display_rows: Option<usize>,
@@ -284,6 +286,10 @@ struct WrapperReceipt {
 
 const RUNNER: &str = concat!(
     include_str!("../assets/legacy.py"),
+    "\n",
+    include_str!("../assets/intervals.py"),
+    "\n",
+    include_str!("../assets/figures.py"),
     "\n",
     include_str!("../assets/runner.py")
 );
@@ -307,6 +313,7 @@ fn build_wrapper_python(job_json_path: &Path) -> String {
 pub enum Source {
     File(PathBuf),
     Inline(String, bool),
+    Figure(String, bool),
     Batch(Vec<crate::batch::Task>),
     Probe(Option<PathBuf>),
 }
@@ -371,7 +378,7 @@ pub fn render(source: Source, output: &crate::Output, allow_partial: bool) -> Re
         },
         _ => None,
     };
-    let reuse = matches!(source, Source::Inline(_, true));
+    let reuse = matches!(source, Source::Inline(_, true) | Source::Figure(_, true));
     let mut batch = Vec::new();
     let (script_clean, script_bytes) = match source {
         Source::Batch(jobs) => {
@@ -379,6 +386,7 @@ pub fn render(source: Source, output: &crate::Output, allow_partial: bool) -> Re
             (PathBuf::from("<batch>"), Vec::new())
         }
         Source::Probe(_) => (PathBuf::from("<doctor>"), Vec::new()),
+        Source::Figure(src, _) => (PathBuf::from("<figure>"), src.into_bytes()),
         Source::Inline(src, _) => (PathBuf::from("<plot>"), src.into_bytes()),
         Source::File(path) => match fs::canonicalize(&path)
             .and_then(|abs| fs::read(&abs).map(|bytes| (strip_win_verbatim(abs), bytes)))
@@ -733,7 +741,18 @@ pub fn render(source: Source, output: &crate::Output, allow_partial: bool) -> Re
             "execute",
             wrec.error_message
                 .unwrap_or_else(|| "script execution failed".to_owned()),
-            "inspect origin_python_traceback and fix script",
+            match code {
+                "engine_unavailable" => {
+                    "This operation requires Origin with the originpro Python package. Run doctor --engine originpro."
+                }
+                "target_not_found" => {
+                    "Run inspect on the source OPJU and use the exact graph name and one-based layer or plot index."
+                }
+                "verification_failed" => {
+                    "Reopened data or graph settings did not match. No files published. Check the requested operation and the selected graph."
+                }
+                _ => "Inspect detail.message and origin_python_traceback.",
+            },
         );
         if let Some(d) = r.detail.as_mut() {
             d.line = wrec.line;
@@ -753,7 +772,7 @@ pub fn render(source: Source, output: &crate::Output, allow_partial: bool) -> Re
             "doctor",
             Some(serde_json::json!({
                 "origin_pid":wrec.pid,"origin_version":wrec.origin_version,
-                "engine":wrec.engine,"compatibility":wrec.compatibility,"python":wrec.python,"isolated":true,"sheets":wrec.sheets,"plot_counts":wrec.plot_counts
+                "engine":wrec.engine,"compatibility":wrec.compatibility,"python":wrec.python,"isolated":true,"graphs":wrec.graphs,"sheets":wrec.sheets,"plot_counts":wrec.plot_counts
             })),
         );
         r.elapsed_ms = started.elapsed().as_millis() as u64;
@@ -858,7 +877,7 @@ impl Export<'_> {
             let data = r.result.unwrap_or_default();
             results.push(serde_json::json!({"name":job.base_name,"plot":job.plot,
                 "verified_rows":data["verified_rows"],"verified_display_rows":data["verified_display_rows"],
-                "plot_counts":data["plot_counts"], "audit":r.audit}));
+                "plot_counts":data["plot_counts"], "verification":data["verification"], "audit":r.audit}));
             response.artifacts.extend(r.artifacts);
         }
         response.result = Some(
@@ -1086,6 +1105,8 @@ impl Export<'_> {
             "run-py",
             Some(serde_json::json!({
                 "graph": wrec.graph,
+                "graphs": wrec.graphs,
+                "verification": wrec.verification,
                 "origin_pid":wrec.pid,
                 "origin_version":wrec.origin_version,
                 "engine":wrec.engine,"compatibility":wrec.compatibility,
