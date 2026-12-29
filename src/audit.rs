@@ -180,21 +180,62 @@ fn apply_mat(m: [f64; 6], x: f64, y: f64) -> [f64; 2] {
     [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]
 }
 
-struct PngStats {
-    w: u32,
-    h: u32,
-    ink: u64,
-    margin: Option<[u32; 4]>,
+pub(crate) struct PngStats {
+    pub w: u32,
+    pub h: u32,
+    pub ink: u64,
+    pub margin: Option<[u32; 4]>,
+    pub blank: bool,
+}
+
+impl PngStats {
+    pub fn pixels(&self) -> u64 {
+        u64::from(self.w) * u64::from(self.h)
+    }
+
+    /// 低于或等于万分之一只提示复核；小图保留单像素提示。
+    pub fn sparse(&self) -> bool {
+        !self.blank && self.ink <= (self.pixels() / 10_000).max(1)
+    }
+}
+
+/// Origin 白底图常有大块连续纯白区域；整块比较仍覆盖每个像素。
+#[inline]
+fn scan_ink<const N: usize>(
+    row: &[u8],
+    blend: impl Fn([u8; N]) -> [u8; 3],
+    mut mark: impl FnMut(u32, [u8; 3]),
+) {
+    let (pixels, tail) = row.as_chunks::<N>();
+    debug_assert!(tail.is_empty());
+    for (i, block) in pixels.chunks(16).enumerate() {
+        if block == [[255; N]; 16] {
+            continue;
+        }
+        for (j, &px) in block.iter().enumerate() {
+            let rgb = blend(px);
+            if rgb != [255; 3] {
+                mark((i * 16 + j) as u32, rgb);
+            }
+        }
+    }
 }
 
 /// 健壮的 PNG 解码与墨迹/留白统计（支持 RGB/RGBA/Gray/GrayAlpha/Indexed/16-bit/交错，透明黑按白底合成）。
-fn inspect_png(bytes: &[u8]) -> Result<PngStats, String> {
-    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+pub(crate) fn inspect_png(bytes: &[u8]) -> Result<PngStats, String> {
+    let mut cursor = Cursor::new(bytes);
+    let mut options = png::DecodeOptions::default();
+    options.set_ignore_checksums(false);
+    options.set_skip_ancillary_crc_failures(false);
+    let mut decoder = png::Decoder::new_with_options(&mut cursor, options);
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder
         .read_info()
         .map_err(|e| format!("PNG decode header failed: {e}"))?;
     let (w, h) = reader.info().size();
+    if reader.info().animation_control.is_some() {
+        return Err("expected a static PNG, got APNG".to_owned());
+    }
     if w == 0 || h == 0 {
         return Err("PNG has zero dimension".to_owned());
     }
@@ -217,32 +258,31 @@ fn inspect_png(bytes: &[u8]) -> Result<PngStats, String> {
     };
 
     let mut ink = 0u64;
+    let mut first_ink = None;
+    let mut varied = false;
     let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0u32, 0u32);
 
     let mut scan_row = |y: u32, row: &[u8]| {
-        for (x, px) in row.chunks_exact(bpp).enumerate() {
-            let (r, g, b) = match color {
-                png::ColorType::Grayscale => (px[0], px[0], px[0]),
-                png::ColorType::GrayscaleAlpha => {
-                    let c = blend_white(px[0], px[1]);
-                    (c, c, c)
-                }
-                png::ColorType::Rgb => (px[0], px[1], px[2]),
-                png::ColorType::Rgba => (
-                    blend_white(px[0], px[3]),
-                    blend_white(px[1], px[3]),
-                    blend_white(px[2], px[3]),
-                ),
-                _ => (255, 255, 255),
-            };
-            if (r & g & b) != 255 {
-                ink += 1;
-                let xu = x as u32;
-                x0 = x0.min(xu);
-                x1 = x1.max(xu + 1);
-                y0 = y0.min(y);
-                y1 = y1.max(y + 1);
+        let mark = |x, rgb| {
+            varied |= *first_ink.get_or_insert(rgb) != rgb;
+            ink += 1;
+            x0 = x0.min(x);
+            x1 = x1.max(x + 1);
+            y0 = y0.min(y);
+            y1 = y1.max(y + 1);
+        };
+        match color {
+            png::ColorType::Grayscale => scan_ink::<1>(row, |[c]| [c; 3], mark),
+            png::ColorType::GrayscaleAlpha => {
+                scan_ink::<2>(row, |[c, a]| [blend_white(c, a); 3], mark)
             }
+            png::ColorType::Rgb => scan_ink::<3>(row, |rgb| rgb, mark),
+            png::ColorType::Rgba => scan_ink::<4>(
+                row,
+                |[r, g, b, a]| [blend_white(r, a), blend_white(g, a), blend_white(b, a)],
+                mark,
+            ),
+            _ => unreachable!("unsupported color type rejected above"),
         }
     };
 
@@ -267,6 +307,16 @@ fn inspect_png(bytes: &[u8]) -> Result<PngStats, String> {
             scan_row(y, row.data());
             y += 1;
         }
+        if y != h {
+            return Err(format!("PNG row count {y} differs from height {h}"));
+        }
+    }
+    // 读完像素后还需检查尾部块及 IEND 的 CRC。
+    reader
+        .finish()
+        .map_err(|e| format!("PNG finish failed: {e}"))?;
+    if cursor.position() != bytes.len() as u64 {
+        return Err("unexpected data after PNG IEND".to_owned());
     }
 
     let margin = if ink == 0 {
@@ -275,7 +325,14 @@ fn inspect_png(bytes: &[u8]) -> Result<PngStats, String> {
         Some([x0, y0, w.saturating_sub(x1), h.saturating_sub(y1)])
     };
 
-    Ok(PngStats { w, h, ink, margin })
+    let blank = ink == 0 || (ink == total_px && !varied);
+    Ok(PngStats {
+        w,
+        h,
+        ink,
+        margin,
+        blank,
+    })
 }
 
 #[inline]
@@ -1201,10 +1258,19 @@ pub fn run_audit(
     };
 
     // 1. PNG 画布、空白与触边检测。
-    if png_stats.ink == 0 {
+    if png_stats.sparse() {
+        issues.push(make_issue(
+            "SPARSE_INK",
+            "review",
+            "png",
+            "measured",
+            "page",
+        ));
+    }
+    if png_stats.blank {
         issues.push(make_issue("BLANK", "fail", "png", "measured", "page"));
     } else if let Some(m) = png_stats.margin
-        && (m[0] == 0 || m[1] == 0 || m[2] == 0 || m[3] == 0)
+        && m.contains(&0)
     {
         let mut iss = make_issue("EDGE_TOUCH", "review", "png", "measured", "page");
         iss.over_px = Some([

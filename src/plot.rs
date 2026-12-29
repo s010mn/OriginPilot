@@ -5,7 +5,8 @@ use csv::{ReaderBuilder, StringRecord, Trim};
 use serde_json::{Value, json};
 use std::{collections::HashSet, fs::File, io, io::Read, path::PathBuf};
 
-#[derive(Debug, clap::Args)]
+#[derive(Debug, clap::Args, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PlotArgs {
     /// 带表头的 UTF-8 逗号分隔文件，允许 BOM。
     #[arg(value_name = "CSV")]
@@ -15,8 +16,10 @@ pub struct PlotArgs {
     x: Option<String>,
     /// 一个或多个 Y 列，默认使用 X 以外的所有列。
     #[arg(long, num_args = 1.., value_name = "COLUMN")]
+    #[serde(default)]
     y: Vec<String>,
     #[arg(long, value_enum, default_value = "line")]
+    #[serde(default)]
     kind: PlotKind,
     /// X 轴标题，默认使用 X 列名。
     #[arg(long)]
@@ -24,14 +27,19 @@ pub struct PlotArgs {
     /// Y 轴标题，默认使用单列名，多列时使用 Value。
     #[arg(long)]
     ylabel: Option<String>,
+    /// 折线图显示误差上限（Y 轴原单位）。保留所有原始数据，要求 X 严格递增。
+    #[arg(long)]
+    max_y_error: Option<f64>,
     /// 只在本机检查 CSV 并返回绘图参数，不连接 Origin。
     #[arg(long)]
+    #[serde(skip)]
     pub dry_run: bool,
 }
 
-#[derive(Debug, Clone, Copy, clap::ValueEnum, serde::Serialize)]
+#[derive(Debug, Clone, Copy, Default, clap::ValueEnum, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum PlotKind {
+    #[default]
     Line,
     Scatter,
     LineSymbol,
@@ -45,6 +53,11 @@ pub struct PreparedPlot {
 }
 
 const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
+// 文件上限覆盖未选列，记录上限防止单行的字段索引或表头在选列前耗尽内存。
+const MAX_CSV_BYTES: usize = 64 * 1024 * 1024;
+const MAX_RECORD_BYTES: usize = 1024 * 1024;
+// 原始 f64 数据至多 16 MB，给后续 JSON、脚本和显示索引留出空间。
+const MAX_VALUES: usize = 2_000_000;
 
 enum QuoteState {
     FieldStart,
@@ -57,14 +70,24 @@ struct CheckedCsv<R> {
     source: R,
     state: QuoteState,
     bom_remaining: &'static [u8],
+    max_bytes: usize,
+    bytes_read: usize,
+    record_bytes: usize,
 }
 
 impl<R: Read> Read for CheckedCsv<R> {
-    /// 透传原始字节，在到达文件末尾时拒绝未闭合的引号字段。
+    /// 按逻辑记录检查大小和引号，状态跨读取缓冲区保留。
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         use QuoteState::*;
 
         let len = self.source.read(buf)?;
+        self.bytes_read += len;
+        if self.bytes_read > self.max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("CSV exceeds {} bytes", self.max_bytes),
+            ));
+        }
         for &byte in &buf[..len] {
             if let Some((&first, rest)) = self.bom_remaining.split_first() {
                 if byte == first {
@@ -77,13 +100,37 @@ impl<R: Read> Read for CheckedCsv<R> {
                 }
                 self.bom_remaining = &[];
             }
+            if matches!(byte, b'\r' | b'\n') && !matches!(self.state, QuotedField) {
+                self.record_bytes = 0;
+                self.state = FieldStart;
+                continue;
+            }
             self.state = match (&self.state, byte) {
                 (FieldStart | AfterQuote, b'"') => QuotedField,
                 (QuotedField, b'"') => AfterQuote,
                 (QuotedField, _) => QuotedField,
-                (_, b',' | b'\r' | b'\n') => FieldStart,
+                (_, b',') => FieldStart,
+                (AfterQuote, _) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected character after closing CSV quote",
+                    ));
+                }
+                (BareField, b'"') => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected quote in unquoted CSV field",
+                    ));
+                }
                 _ => BareField,
             };
+            self.record_bytes += 1;
+            if self.record_bytes > MAX_RECORD_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "CSV record exceeds 1 MiB",
+                ));
+            }
         }
         if len == 0 && !buf.is_empty() && matches!(self.state, QuotedField) {
             return Err(io::Error::new(
@@ -194,17 +241,37 @@ pub fn prepare(args: &PlotArgs) -> Result<PreparedPlot, Box<Receipt>> {
 }
 
 fn read_plot(args: &PlotArgs, input: impl Read) -> Result<PreparedPlot, Box<Receipt>> {
+    read_limited_plot(args, input, MAX_CSV_BYTES, MAX_VALUES)
+}
+
+fn read_limited_plot(
+    args: &PlotArgs,
+    input: impl Read,
+    max_bytes: usize,
+    max_values: usize,
+) -> Result<PreparedPlot, Box<Receipt>> {
     let input = CheckedCsv {
         source: input,
         state: QuoteState::FieldStart,
         bom_remaining: UTF8_BOM,
+        max_bytes,
+        bytes_read: 0,
+        record_bytes: 0,
     };
     let mut reader = ReaderBuilder::new().trim(Trim::All).from_reader(input);
     let headers = reader.headers().map_err(csv_error)?.clone();
     let indices = selected(args, &headers)?;
+    let max_rows = max_values / indices.len();
     let mut columns = vec![Vec::new(); indices.len()];
     for record in reader.records() {
         let record = record.map_err(csv_error)?;
+        if columns[0].len() >= max_rows {
+            return Err(invalid(
+                "invalid_csv",
+                format!("selected CSV columns exceed {max_values} numeric values"),
+                "select fewer columns or split the CSV into smaller files",
+            ));
+        }
         for (&index, column) in indices.iter().zip(&mut columns) {
             let Some(value) = record[index].parse::<f64>().ok().filter(|n| n.is_finite()) else {
                 let mut receipt = invalid(
@@ -238,13 +305,28 @@ fn read_plot(args: &PlotArgs, input: impl Read) -> Result<PreparedPlot, Box<Rece
     }
     let x = &headers[indices[0]];
     let y: Vec<_> = indices[1..].iter().map(|&i| &headers[i]).collect();
-    let summary = json!({
+    let mut summary = json!({
         "rows": rows, "kind": args.kind, "x": x, "y": y,
         "xlabel": args.xlabel.as_deref().unwrap_or(x),
         "ylabel": args.ylabel.as_deref().unwrap_or(if y.len() == 1 {y[0]} else {"Value"}),
     });
-    // 先把数据序列化为 JSON，再把整段 JSON 编码成单个字符串字面量。
-    let data = serde_json::to_string(&(&summary, &columns)).expect("serializable plot data");
+    let keep = if let Some(limit) = args.max_y_error {
+        if !matches!(args.kind, PlotKind::Line) {
+            return Err(invalid(
+                "invalid_envelope",
+                "Only continuous line charts can be simplified",
+                "Use --kind line or remove --max-y-error",
+            ));
+        }
+        let (indices, measured) = crate::envelope::select(&columns, limit).map_err(|msg|
+            invalid("invalid_envelope", msg, "Use a positive absolute Y tolerance and strictly increasing X. Otherwise omit --max-y-error."))?;
+        summary["display"] =
+            json!({"rows":indices.len(), "max_y_error":limit, "measured_y_errors":measured});
+        Some(indices)
+    } else {
+        None
+    };
+    let data = serde_json::to_string(&(&summary, &columns, &keep)).expect("serializable plot data");
     let script = format!(
         "{}\ndraw_plot(*json.loads({}))\n",
         include_str!("../assets/plot.py"),
@@ -344,6 +426,62 @@ mod tests {
             assert_eq!(err.error.as_deref(), Some(code));
             assert_eq!(err.exit_code, 2);
         }
+    }
+
+    #[test]
+    fn rejects_malformed_quotes_even_in_unselected_columns() {
+        let args = args(&["--y", "y"]);
+        for row in [
+            "1,ok,\"3\"4",
+            "1,\"text\" ,3",
+            "1,a\"b,3",
+            "1,\"a\"\"b\"c,3",
+        ] {
+            let csv = format!("x,note,y\r\n0,ok,1\r\n{row}");
+            let err = read_plot(&args, csv.as_bytes()).unwrap_err();
+            assert_eq!(err.error.as_deref(), Some("invalid_csv"), "{row}");
+        }
+    }
+
+    #[test]
+    fn checks_quotes_split_across_reads() {
+        let args = args(&["--y", "y"]);
+        let start = b"x,note,y\r\n0,\"a\"".as_slice();
+        let valid = start.chain(b"\"b\r\nc\",1\r\n1,d,2".as_slice());
+        assert_eq!(read_plot(&args, valid).unwrap().summary["rows"], 2);
+        let invalid = start.chain(b"b,1\r\n1,d,2".as_slice());
+        assert_eq!(
+            read_plot(&args, invalid).unwrap_err().error.as_deref(),
+            Some("invalid_csv")
+        );
+    }
+
+    #[test]
+    fn caps_all_input_bytes_but_counts_only_selected_values() {
+        let args = args(&["--y", "y"]);
+        let csv = b"x,note,y\n0,ignored,1\n1,ignored,2".as_slice();
+        assert!(read_limited_plot(&args, csv, csv.len(), 4).is_ok());
+        for (bytes, values, message) in [
+            (csv.len() - 1, 4, "bytes"),
+            (csv.len(), 3, "numeric values"),
+        ] {
+            let err = read_limited_plot(&args, csv, bytes, values).unwrap_err();
+            assert_eq!(err.error.as_deref(), Some("invalid_csv"));
+            assert!(err.detail.unwrap().message.contains(message));
+        }
+    }
+
+    #[test]
+    fn record_limit_counts_embedded_newlines_but_excludes_terminators() {
+        let args = args(&["--y", "y"]);
+        let prefix = "0,\"a\r\n";
+        let suffix = "\",1";
+        let padding = "b".repeat(MAX_RECORD_BYTES - prefix.len() - suffix.len());
+        let csv = |extra: &str| format!("x,note,y\r\n{prefix}{padding}{extra}{suffix}\r\n1,d,2");
+        assert!(read_plot(&args, csv("").as_bytes()).is_ok());
+        let err = read_plot(&args, csv("b").as_bytes()).unwrap_err();
+        assert_eq!(err.error.as_deref(), Some("invalid_csv"));
+        assert!(err.detail.unwrap().message.contains("record exceeds"));
     }
 
     #[test]

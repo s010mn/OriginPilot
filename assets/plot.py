@@ -1,16 +1,24 @@
 import json
 import math
 
-import originpro as op
 
-
-def draw_plot(spec, columns):
+def draw_plot(spec, columns, keep):
     """从已验证的数值列生成可编辑的 Origin 图。"""
-    sheet = op.new_sheet("w")
+    book = op.new_book("w")
+    sheet = book[0]
     sheet.cols = len(columns)
     names = [spec["x"], *spec["y"]]
     for index, values in enumerate(columns):
         sheet.from_list(index, values, lname=names[index], axis="Y" if index else "X")
+
+    display = None
+    if keep is not None:
+        sheet.name = "Raw"
+        sheet = book.add_sheet("Display")
+        sheet.cols = len(columns)
+        display = [[col[i] for i in keep] for col in columns]
+        for index, values in enumerate(display):
+            sheet.from_list(index, values, lname=names[index], axis="Y" if index else "X")
 
     kind = spec["kind"]
     plot_type = {"line": "l", "scatter": "s", "line-symbol": "y", "column": "c"}[kind]
@@ -45,4 +53,4 @@ def draw_plot(spec, columns):
         legend.text = "\n".join(
             rf"\l({i}) %({i},@L)" for i in range(1, len(columns))
         )
-    export_graph(gp, columns=columns)
+    export_graph(gp, columns=columns, display=display)

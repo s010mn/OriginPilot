@@ -50,7 +50,7 @@ pub struct LockError {
     pub wait_ms: u64,
 }
 
-/// 获取全局 OriginPro 2027 串行互斥锁。
+/// 获取全局 OriginPro 串行互斥锁。
 pub fn acquire(timeout_sec: u64) -> Result<MutexGuard, LockError> {
     acquire_named(MUTEX_NAME, timeout_sec.saturating_mul(1000))
 }

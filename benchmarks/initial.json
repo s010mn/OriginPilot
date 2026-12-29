@@ -1,0 +1,31 @@
+{
+  "origin_mcp_commit": "effedffb9f7f4ed73ae7c2e35244e5fc6bef4292",
+  "originpilot_exe_sha256": "aa48240c0c95e2d6f6dfc7dae4b1c8f7528b85506592e66ed9121b524e225885",
+  "python": "3.13.12",
+  "logical_cpus": 8,
+  "files_per_round": 10,
+  "expected_blank": 2,
+  "errors": 0,
+  "rounds": 5,
+  "ms": {
+    "origin_mcp": [
+      48827.572,
+      49658.819,
+      73559.748,
+      53060.884,
+      26839.998
+    ],
+    "originpilot": [
+      241.783,
+      186.97,
+      526.888,
+      561.49,
+      1148.324
+    ]
+  },
+  "medians_ms": {
+    "origin_mcp": 49658.819,
+    "originpilot": 526.888
+  },
+  "ratio": 94.25
+}

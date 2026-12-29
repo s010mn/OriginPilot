@@ -1,4 +1,4 @@
-//! OriginPro 2027 私有 STA COM 工作进程与超时隔离监督器（超时仅杀私有 worker，绝不杀 Origin64.exe）。
+//! OriginPro 私有 STA COM 工作进程与超时隔离监督器（超时仅杀私有 worker，绝不杀 Origin64.exe）。
 
 use crate::{types::ModalAlert, watch::DialogWatchdog};
 use serde::{Deserialize, Serialize};
@@ -7,7 +7,11 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     marker::PhantomData,
     mem::ManuallyDrop,
-    os::windows::{io::AsRawHandle, process::CommandExt},
+    os::windows::{
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        process::CommandExt,
+    },
+    path::Path,
     process::{Command, Stdio},
     rc::Rc,
     thread,
@@ -31,7 +35,7 @@ use windows::{
                 PENDINGMSG_WAITDEFPROCESS, SERVERCALL_ISHANDLED, SERVERCALL_REJECTED,
                 SERVERCALL_RETRYLATER,
             },
-            Threading::{CREATE_NO_WINDOW, WaitForSingleObject},
+            Threading::{CREATE_NO_WINDOW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
             Variant::{VARIANT, VT_BOOL, VT_BSTR, VT_R8},
         },
     },
@@ -116,7 +120,9 @@ pub fn run_supervised(
         .spawn()
         .map_err(|e| format!("spawn com worker failed: {e}"))?;
 
-    let payload = serde_json::to_string(req).map_err(|e| format!("serialize req failed: {e}"))?;
+    let timeout_ms = timeout_sec.saturating_mul(1000).min((u32::MAX - 1) as u64) as u32;
+    let payload = serde_json::to_string(&(req, timeout_ms))
+        .map_err(|e| format!("serialize req failed: {e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
         let _ = writeln!(stdin, "{payload}");
         let _ = stdin.flush();
@@ -134,7 +140,6 @@ pub fn run_supervised(
         stderr.read_to_string(&mut s).map(|_| s)
     });
     let watchdog = DialogWatchdog::start(origin_pids, phase);
-    let timeout_ms = timeout_sec.saturating_mul(1000).min((u32::MAX - 1) as u64) as u32;
     let raw_handle = HANDLE(child.as_raw_handle());
     let wait_rc = unsafe { WaitForSingleObject(raw_handle, timeout_ms) };
     let modal_alerts = watchdog.stop();
@@ -195,7 +200,7 @@ pub fn run_worker_main() -> i32 {
         emit_worker(&WorkerResponse::err("worker_io", None, "empty request"));
         return 1;
     }
-    let req: WorkerRequest = match serde_json::from_str(line.trim()) {
+    let (req, timeout_ms): (WorkerRequest, u32) = match serde_json::from_str(line.trim()) {
         Ok(r) => r,
         Err(e) => {
             emit_worker(&WorkerResponse::err("worker_parse", None, format!("{e}")));
@@ -203,7 +208,8 @@ pub fn run_worker_main() -> i32 {
         }
     };
 
-    let resp = execute_worker_request(&req);
+    let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+    let resp = execute_worker_request(&req, deadline);
     let exit_code = if resp.ok { 0 } else { 1 };
     emit_worker(&resp);
     exit_code
@@ -456,8 +462,34 @@ fn read_number(v: &VARIANT) -> windows::core::Result<f64> {
     f64::try_from(v)
 }
 
-fn execute_worker_request(req: &WorkerRequest) -> WorkerResponse {
-    let _sta = match Sta::enter() {
+/// 只接受本次包装器回执确认的新实例。已有桌面实例的拒绝回执交给调用方处理。
+fn private_pid(path: &Path, receipt: &serde_json::Value) -> Option<u32> {
+    let run_id = path.file_stem()?.to_str()?.strip_prefix("_rcpt_")?;
+    if run_id.is_empty() || receipt["run_id"] != run_id || receipt["private_instance"] != true {
+        return None;
+    }
+    u32::try_from(receipt["pid"].as_u64()?)
+        .ok()
+        .filter(|&pid| pid != 0)
+}
+
+/// 在请求退出前固定进程对象，只申请等待权限，避免退出后按已复用的 PID 查找。
+fn open_for_exit(pid: u32) -> windows::core::Result<OwnedHandle> {
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }?;
+    // OpenProcess 成功返回独占的有效句柄，由 OwnedHandle 负责关闭。
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle.0) })
+}
+
+fn wait_for_exit(process: &OwnedHandle, timeout_ms: u32) -> windows::core::Result<bool> {
+    match unsafe { WaitForSingleObject(HANDLE(process.as_raw_handle()), timeout_ms) } {
+        WAIT_OBJECT_0 => Ok(true),
+        WAIT_TIMEOUT => Ok(false),
+        _ => Err(Error::from_thread()),
+    }
+}
+
+fn execute_worker_request(req: &WorkerRequest, deadline: Instant) -> WorkerResponse {
+    let sta = match Sta::enter() {
         Ok(s) => s,
         Err(e) => {
             return WorkerResponse::err(
@@ -467,7 +499,7 @@ fn execute_worker_request(req: &WorkerRequest) -> WorkerResponse {
             );
         }
     };
-    let _filter = MessageFilterGuard::register(Duration::from_secs(10));
+    let filter = MessageFilterGuard::register(Duration::from_secs(10));
     let app = match OriginApp::connect(matches!(req, WorkerRequest::RunWrapper { .. })) {
         Ok(a) => a,
         Err((hr, msg)) => return WorkerResponse::err("com_error", Some(hr), msg),
@@ -550,14 +582,19 @@ fn execute_worker_request(req: &WorkerRequest) -> WorkerResponse {
             let cmd = format!("run -pyf \"{wrapper_path_slash}\";");
             let executed = app.execute(&cmd);
             // 仅在内置 Python 已确认进程归属时退出，绝不关闭已有桌面工程。
-            let owned = std::fs::read(receipt_path)
+            let receipt = std::fs::read(receipt_path)
                 .ok()
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                .is_some_and(|r| r["private_instance"] == true);
-            if owned {
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+            if let Some(pid) = receipt.as_ref().and_then(|r| private_pid(receipt_path, r)) {
+                // 即使打开句柄失败，也应对已确认的私有实例请求正常退出。
+                let process = open_for_exit(pid);
                 let exit = lookup(&app.app, w!("Exit"))
                     .and_then(|id| invoke_retry(&app.app, id, DISPATCH_METHOD, None))
                     .and_then(|v| read_bool(&v).map_err(|e| (e.code(), e.to_string())));
+                // Exit 返回 true 只表示请求已接受。保留代理或 STA 可能阻止服务器退出。
+                drop(app);
+                drop(filter);
+                drop(sta);
                 if !matches!(exit, Ok(true)) {
                     return WorkerResponse::err(
                         "exit_failed",
@@ -565,6 +602,41 @@ fn execute_worker_request(req: &WorkerRequest) -> WorkerResponse {
                         format!("Origin could not close the private instance: {exit:?}"),
                     );
                 }
+                // 监督器持锁限制总时长。即使父进程意外退出，worker 也只等待剩余时间。
+                let remaining_ms = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u32;
+                match process.and_then(|handle| wait_for_exit(&handle, remaining_ms)) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return WorkerResponse::err(
+                            "timeout",
+                            None,
+                            format!(
+                                "Timed out waiting for private Origin PID {pid} to exit; it may still be running"
+                            ),
+                        );
+                    }
+                    Err(e) => {
+                        return WorkerResponse::err(
+                            "exit_wait_failed",
+                            Some(e.code()),
+                            format!("Could not confirm exit of private Origin PID {pid}: {e}"),
+                        );
+                    }
+                }
+            } else if matches!(executed, Ok(true))
+                && !receipt.as_ref().is_some_and(|r| r["ok"] == false)
+            {
+                return WorkerResponse::err(
+                    if receipt.is_some() {
+                        "receipt_invalid"
+                    } else {
+                        "receipt_missing"
+                    },
+                    None,
+                    "Wrapper did not confirm a private Origin process for this run",
+                );
             }
             match executed {
                 Ok(false) => WorkerResponse::err("lt_failed", None, "Origin rejected run -pyf"),
@@ -584,5 +656,52 @@ fn execute_worker_request(req: &WorkerRequest) -> WorkerResponse {
                 Err((hr, msg)) => WorkerResponse::err("com_error", Some(hr), msg),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_current_private_receipt_identifies_process() {
+        let path = Path::new("_rcpt_current.json");
+        let mut receipt = json!({"run_id":"current", "pid":42, "ok":false});
+        assert_eq!(private_pid(path, &receipt), None);
+        receipt["private_instance"] = json!(true);
+        // 包装器内部报错时也要回收它已经确认的私有实例。
+        assert_eq!(private_pid(path, &receipt), Some(42));
+        assert_eq!(private_pid(Path::new("_rcpt_stale.json"), &receipt), None);
+        for pid in [
+            json!(null),
+            json!(0),
+            json!(-1),
+            json!(4294967296u64),
+            json!("42"),
+        ] {
+            receipt["pid"] = pid;
+            assert_eq!(private_pid(path, &receipt), None);
+        }
+        assert!(open_for_exit(0).is_err());
+    }
+
+    #[test]
+    fn wait_observes_child_exit_without_terminating_it() {
+        // 子进程阻塞在输入管道，允许先检查超时，再让它自行退出。
+        let mut child = Command::new("cmd.exe")
+            .args(["/d", "/q", "/c", "set /p value="])
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let handle = open_for_exit(child.id()).unwrap();
+        assert!(!wait_for_exit(&handle, 10).unwrap());
+        assert!(child.try_wait().unwrap().is_none());
+        writeln!(child.stdin.take().unwrap(), "done").unwrap();
+        assert!(wait_for_exit(&handle, 5000).unwrap());
+        assert!(child.wait().unwrap().success());
+        assert!(wait_for_exit(&handle, 0).unwrap());
     }
 }

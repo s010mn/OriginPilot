@@ -13,6 +13,7 @@ jobs:
       - run: rustup toolchain install 1.95.0 --profile minimal --component clippy,rustfmt
       - run: cargo +1.95.0 fmt --check
       - run: cargo +1.95.0 clippy --locked --all-targets -- -D warnings
+      - run: python tests/compatibility.py
       - run: cargo +1.95.0 test --locked
       - run: cargo +1.95.0 build --release --locked
       - run: .\target\release\origin2027.exe plot examples/demo.csv --dry-run

@@ -228,7 +228,7 @@ fn make_run_id(script_sha: &str) -> String {
     hex_lower(&digest[..16])
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex_lower(&hasher.finalize())
@@ -269,15 +269,31 @@ struct WrapperReceipt {
     pid: u32,
     python: Option<String>,
     origin_version: Option<f64>,
+    engine: Option<String>,
+    compatibility: Option<String>,
     plot_counts: Option<Vec<usize>>,
     sheets: Option<Vec<SheetInfo>>,
     verified_rows: Option<usize>,
+    verified_display_rows: Option<usize>,
+    base_name: Option<String>,
+    #[serde(default)]
+    items: Vec<WrapperReceipt>,
     #[serde(default)]
     layer_frames_pct: Vec<[f64; 5]>,
 }
 
-fn build_wrapper_python(job_json_path: &Path) -> String {
+const RUNNER: &str = concat!(
+    include_str!("../assets/legacy.py"),
+    "\n",
     include_str!("../assets/runner.py")
+);
+
+pub fn runner_hash() -> String {
+    sha256_hex(RUNNER.as_bytes())
+}
+
+fn build_wrapper_python(job_json_path: &Path) -> String {
+    RUNNER
         .replace(
             "__MODULES__",
             &serde_json::to_string(BANNED_MODULES).unwrap(),
@@ -291,10 +307,11 @@ fn build_wrapper_python(job_json_path: &Path) -> String {
 pub enum Source {
     File(PathBuf),
     Inline(String, bool),
+    Batch(Vec<crate::batch::Task>),
     Probe(Option<PathBuf>),
 }
 
-pub fn probe(project: Option<PathBuf>, timeout: u64) -> Receipt {
+pub fn probe(project: Option<PathBuf>, timeout: u64, engine: crate::Engine) -> Receipt {
     let name = if project.is_some() {
         "inspect"
     } else {
@@ -303,6 +320,7 @@ pub fn probe(project: Option<PathBuf>, timeout: u64) -> Receipt {
     let mut r = render(
         Source::Probe(project),
         &crate::Output {
+            engine,
             out_dir: std::env::temp_dir(),
             base_name: "probe".into(),
             timeout,
@@ -354,7 +372,12 @@ pub fn render(source: Source, output: &crate::Output, allow_partial: bool) -> Re
         _ => None,
     };
     let reuse = matches!(source, Source::Inline(_, true));
+    let mut batch = Vec::new();
     let (script_clean, script_bytes) = match source {
+        Source::Batch(jobs) => {
+            batch = jobs;
+            (PathBuf::from("<batch>"), Vec::new())
+        }
         Source::Probe(_) => (PathBuf::from("<doctor>"), Vec::new()),
         Source::Inline(src, _) => (PathBuf::from("<plot>"), src.into_bytes()),
         Source::File(path) => match fs::canonicalize(&path)
@@ -445,9 +468,10 @@ pub fn render(source: Source, output: &crate::Output, allow_partial: bool) -> Re
     let cache_file = out_abs.join(format!("{base_name}.originpilot.json"));
     let key = sha256_hex(
         format!(
-            "{}:{}:{script_sha}:{do_audit}:{width_mm}:{expect_layers:?}",
+            "{}:{}:{:?}:{script_sha}:{do_audit}:{width_mm}:{expect_layers:?}",
             env!("CARGO_PKG_VERSION"),
-            include_str!("../assets/runner.py")
+            runner_hash(),
+            output.engine
         )
         .as_bytes(),
     );
@@ -531,6 +555,8 @@ pub fn render(source: Source, output: &crate::Output, allow_partial: bool) -> Re
         "run_id": run_id,
         "script_file": script_clean.to_string_lossy(),
         "source":script_text,
+        "engine":output.engine,
+        "batch":batch,
         "desktop_pids": watch::find_origin_pids(),
         "probe":probe,
         "project":project,
@@ -645,7 +671,7 @@ pub fn render(source: Source, output: &crate::Output, allow_partial: bool) -> Re
             wr.detail
                 .clone()
                 .unwrap_or_else(|| "COM execution error".to_owned()),
-            "verify OriginPro 2027 is responsive and retry",
+            "Check whether a private Origin process is still running before retrying. Never terminate a desktop session.",
         );
         r.run_id = Some(run_id);
         r.lock_wait_ms = lock_wait_ms;
@@ -692,16 +718,7 @@ pub fn render(source: Source, output: &crate::Output, allow_partial: bool) -> Re
         }
     };
 
-    let win_counts = WindowCounts {
-        limit: 12,
-        complete: wrec.windows_after.is_some(),
-        before: wrec.windows_before,
-        clean: wrec.windows_clean,
-        peak_observed: None,
-        after: wrec.windows_after,
-        reopened: wrec.reopened,
-        final_count: wrec.reopened.or(wrec.windows_after),
-    };
+    let win_counts = window_counts(&wrec);
 
     if !wrec.ok {
         let code = wrec.error_code.as_deref().unwrap_or("python_exception");
@@ -736,270 +753,31 @@ pub fn render(source: Source, output: &crate::Output, allow_partial: bool) -> Re
             "doctor",
             Some(serde_json::json!({
                 "origin_pid":wrec.pid,"origin_version":wrec.origin_version,
-                "python":wrec.python,"isolated":true,"sheets":wrec.sheets,"plot_counts":wrec.plot_counts
+                "engine":wrec.engine,"compatibility":wrec.compatibility,"python":wrec.python,"isolated":true,"sheets":wrec.sheets,"plot_counts":wrec.plot_counts
             })),
         );
         r.elapsed_ms = started.elapsed().as_millis() as u64;
         return r;
     }
-    if wrec.windows_after.is_none() || (wrec.plot_counts.is_some() && wrec.reopened.is_none()) {
-        return Receipt::err(
-            Some("run-py"),
-            8,
-            "window_count_unknown",
-            "verify",
-            "Cannot count Origin windows",
-            "Check the project in Origin",
-        );
-    }
-
-    if let Some(after) = wrec.windows_after.max(wrec.reopened)
-        && after > 12
-    {
-        let mut r = Receipt::err(
-            Some("run-py"),
-            8,
-            "window_limit",
-            "verify",
-            format!(
-                "Origin project contains {after} windows, exceeding Learning Edition limit of 12"
-            ),
-            "consolidate data into fewer workbooks/sheets so total windows <= 12",
-        );
-        r.run_id = Some(run_id);
-        r.lock_wait_ms = lock_wait_ms;
-        r.modal_alerts = sup.modal_alerts;
-        r.windows = Some(win_counts);
-        r.elapsed_ms = started.elapsed().as_millis() as u64;
-        return r;
-    }
-
-    // 8. 核验四件套产物存在性、新鲜度与文件头真实性。
-    let expected = [
-        ("opju", format!("{base_name}.opju")),
-        ("png", format!("{base_name}.png")),
-        ("pdf", format!("{base_name}.pdf")),
-        ("svg", format!("{base_name}.svg")),
-    ];
-    let mut verified_entries: Vec<ArtifactEntry> = Vec::new();
-    let mut png_bytes: Option<Vec<u8>> = None;
-    let mut svg_bytes: Option<Vec<u8>> = None;
-    let mut pdf_bytes: Option<Vec<u8>> = None;
-
-    for (kind, fname) in &expected {
-        let p = stage.path().join(fname);
-        let meta = match fs::symlink_metadata(&p) {
-            Ok(m) if m.is_file() => m,
-            _ => {
-                if allow_partial {
-                    continue;
-                }
-                let hint = if *kind == "pdf" || *kind == "svg" {
-                    "ensure expGraph passes path:= and filename:= separately (never put full path in filename:=)"
-                } else {
-                    "verify script writes all 4 outputs (<base_name>.opju/.png/.pdf/.svg) into ORIGIN2027_OUT_DIR"
-                };
-                let mut r = Receipt::err(
-                    Some("run-py"),
-                    9,
-                    "missing_artifact",
-                    "verify",
-                    format!(
-                        "expected output '{}' was not created in '{}'",
-                        fname,
-                        out_abs.display()
-                    ),
-                    hint,
-                );
-                r.run_id = Some(run_id);
-                r.lock_wait_ms = lock_wait_ms;
-                r.modal_alerts = sup.modal_alerts;
-                r.windows = Some(win_counts);
-                r.elapsed_ms = started.elapsed().as_millis() as u64;
-                return r;
-            }
-        };
-        let mtime_ms = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        // 允许 1500 ms 文件系统时间戳粒度缓冲，但严防旧产物冒充本轮结果。
-        if mtime_ms + 1500 < started_unix_ms {
-            let mut r = Receipt::err(
-                Some("run-py"),
-                9,
-                "stale_artifact",
-                "verify",
-                format!(
-                    "artifact '{fname}' mtime ({mtime_ms}) is older than run start ({started_unix_ms})"
-                ),
-                "ensure script overwrites target files during this run (overwrite:=replace)",
-            );
-            r.run_id = Some(run_id);
-            r.lock_wait_ms = lock_wait_ms;
-            r.modal_alerts = sup.modal_alerts;
-            r.windows = Some(win_counts);
-            r.elapsed_ms = started.elapsed().as_millis() as u64;
-            return r;
-        }
-        let bytes = match fs::read(&p) {
-            Ok(b) if !b.is_empty() => b,
-            _ => {
-                let mut r = Receipt::err(
-                    Some("run-py"),
-                    9,
-                    "format_invalid",
-                    "verify",
-                    format!("artifact '{fname}' is empty or unreadable"),
-                    "verify Origin export succeeded",
-                );
-                r.run_id = Some(run_id);
-                r.lock_wait_ms = lock_wait_ms;
-                r.modal_alerts = sup.modal_alerts;
-                r.windows = Some(win_counts);
-                r.elapsed_ms = started.elapsed().as_millis() as u64;
-                return r;
-            }
-        };
-
-        if let Err((err_code, msg, hint)) = verify_artifact_magic(kind, &bytes) {
-            let mut r = Receipt::err(Some("run-py"), 9, err_code, "verify", msg, hint);
-            r.run_id = Some(run_id);
-            r.lock_wait_ms = lock_wait_ms;
-            r.modal_alerts = sup.modal_alerts;
-            r.windows = Some(win_counts);
-            r.elapsed_ms = started.elapsed().as_millis() as u64;
-            return r;
-        }
-
-        let digest = sha256_hex(&bytes);
-        verified_entries.push(ArtifactEntry {
-            kind: (*kind).to_owned(),
-            file: fname.clone(),
-            bytes: bytes.len() as u64,
-            sha256: digest,
-            last_write_unix_ms: mtime_ms,
-        });
-
-        match *kind {
-            "png" => png_bytes = Some(bytes),
-            "svg" => svg_bytes = Some(bytes),
-            "pdf" => pdf_bytes = Some(bytes),
-            _ => {}
-        }
-    }
-
-    if verified_entries.is_empty() || (do_audit && png_bytes.is_none()) {
-        return Receipt::err(
-            Some("run-py"),
-            9,
-            "missing_artifact",
-            "verify",
-            "Expected at least one artifact and a PNG when auditing",
-            "Call export_graph(graph) in the script",
-        );
-    }
-    for (i, entry) in verified_entries.iter().enumerate() {
-        if let Err(e) = publish(stage.path(), &out_abs, &entry.file) {
-            let mut r = Receipt::err(
-                Some("run-py"),
-                9,
-                "publish_failed",
-                "publish",
-                format!("Cannot publish {}: {e}", entry.file),
-                "Check the listed files and use a fresh output name. Existing files were not replaced.",
-            );
-            r.artifacts = verified_entries[..i].to_vec();
-            return r;
-        }
-    }
-    // 9. 如启用 --audit，则在同进程纯 Rust 离线完成几何体检（不额外拉进程）。
-    let mut audit_env = None;
-    let mut audit_failed_code: Option<&'static str> = None;
-    if do_audit && let Some(ref png) = png_bytes {
-        match audit::run_audit(
-            png,
-            svg_bytes.as_deref(),
-            pdf_bytes.as_deref(),
-            "pre1",
-            width_mm,
-            expect_layers,
-        ) {
-            Ok(env) => {
-                if env.status == "fail" {
-                    audit_failed_code = Some("audit_failed");
-                } else if env.status == "incomplete" {
-                    audit_failed_code = Some("audit_incomplete");
-                }
-                audit_env = Some(env);
-            }
-            Err(msg) => {
-                let mut r = Receipt::err(
-                    Some("run-py"),
-                    10,
-                    "audit_error",
-                    "audit",
-                    msg,
-                    "inspect exported PNG/SVG/PDF files",
-                );
-                r.run_id = Some(run_id);
-                r.lock_wait_ms = lock_wait_ms;
-                r.modal_alerts = sup.modal_alerts;
-                r.windows = Some(win_counts);
-                r.artifacts = verified_entries;
-                r.elapsed_ms = started.elapsed().as_millis() as u64;
-                return r;
-            }
-        }
-    }
-
-    let finished_unix_ms = now_unix_ms();
-
-    if let Some(acode) = audit_failed_code {
-        let mut r = Receipt::err(
-            Some("run-py"),
-            10,
-            acode,
-            "audit",
-            format!("preflight audit returned '{acode}'; inspect audit.report.issues"),
-            "fix reported hard-gate issues (blank canvas, layer overlap, or missing evidence) and re-run",
-        );
-        r.run_id = Some(run_id);
-        r.lock_wait_ms = lock_wait_ms;
-        r.modal_alerts = sup.modal_alerts;
-        r.windows = Some(win_counts);
-        r.artifacts = verified_entries;
-        r.audit = audit_env;
-        r.elapsed_ms = started.elapsed().as_millis() as u64;
-        return r;
-    }
-
-    let mut receipt = Receipt::ok(
-        "run-py",
-        Some(serde_json::json!({
-            "graph": wrec.graph,
-            "origin_pid":wrec.pid,
-            "origin_version":wrec.origin_version,
-            "plot_counts":wrec.plot_counts,
-            "out_dir":out_abs,
-            "verified_rows":wrec.verified_rows,
-            "sheets":wrec.sheets,
-            "script_sha256": script_sha,
-            "started_unix_ms": started_unix_ms,
-            "finished_unix_ms": finished_unix_ms,
-            "replayed": false,
-            "layer_frames_pct": wrec.layer_frames_pct,
-        })),
-    );
+    let export = Export {
+        stage: stage.path(),
+        out_abs: &out_abs,
+        started_unix_ms,
+        output,
+        allow_partial,
+    };
+    let mut receipt = if batch.is_empty() {
+        export.finish(wrec, base_name, &script_sha)
+    } else {
+        export.finish_batch(wrec, &batch)
+    };
     receipt.run_id = Some(run_id);
     receipt.lock_wait_ms = lock_wait_ms;
     receipt.modal_alerts = sup.modal_alerts;
-    receipt.windows = Some(win_counts);
-    receipt.artifacts = verified_entries;
-    receipt.audit = audit_env;
     receipt.elapsed_ms = started.elapsed().as_millis() as u64;
+    if !receipt.ok {
+        return receipt;
+    }
     if reuse {
         let data = serde_json::json!({"key":key, "receipt":receipt});
         let saved = fs::write(stage.path().join("cache.json"), data.to_string())
@@ -1020,6 +798,316 @@ pub fn render(source: Source, output: &crate::Output, allow_partial: bool) -> Re
     receipt
 }
 
+fn window_counts(wrec: &WrapperReceipt) -> WindowCounts {
+    WindowCounts {
+        limit: 12,
+        complete: wrec.windows_after.is_some(),
+        before: wrec.windows_before,
+        clean: wrec.windows_clean,
+        peak_observed: None,
+        after: wrec.windows_after,
+        reopened: wrec.reopened,
+        final_count: wrec.reopened.or(wrec.windows_after),
+    }
+}
+struct Export<'a> {
+    stage: &'a Path,
+    out_abs: &'a Path,
+    output: &'a crate::Output,
+    started_unix_ms: u64,
+    allow_partial: bool,
+}
+
+impl Export<'_> {
+    fn finish_batch(&self, wrapper: WrapperReceipt, jobs: &[crate::batch::Task]) -> Receipt {
+        let mismatch = || {
+            Receipt::err(
+                Some("batch"),
+                7,
+                "receipt_invalid",
+                "verify",
+                "Batch items do not match the requested data or jobs",
+                "No results published. Check the Origin installation.",
+            )
+        };
+        if jobs.len() != wrapper.items.len() {
+            return mismatch();
+        }
+        let mut results = Vec::with_capacity(jobs.len());
+        let mut response = Receipt::ok("batch", None);
+        for (record, job) in wrapper.items.into_iter().zip(jobs) {
+            if !record.ok
+                || record.pid != wrapper.pid
+                || record.run_id != wrapper.run_id
+                || record.base_name.as_ref() != Some(&job.base_name)
+                || record.verified_rows.map(|n| n as u64) != job.plot["rows"].as_u64()
+                || record.verified_display_rows.map(|n| n as u64)
+                    != job.plot["display"]["rows"].as_u64()
+            {
+                return mismatch();
+            }
+            let r = self.finish(record, &job.base_name, &job.source_sha256);
+            if !r.ok {
+                let mut err = r;
+                if let Some(d) = err.detail.as_mut() {
+                    d.message = format!("{}: {}", job.base_name, d.message);
+                }
+                err.artifacts.clear();
+                return err;
+            }
+            let data = r.result.unwrap_or_default();
+            results.push(serde_json::json!({"name":job.base_name,"plot":job.plot,
+                "verified_rows":data["verified_rows"],"verified_display_rows":data["verified_display_rows"],
+                "plot_counts":data["plot_counts"], "audit":r.audit}));
+            response.artifacts.extend(r.artifacts);
+        }
+        response.result = Some(
+            serde_json::json!({"origin_pid":wrapper.pid,"origin_version":wrapper.origin_version,"engine":wrapper.engine,"compatibility":wrapper.compatibility,"jobs":results,"replayed":false}),
+        );
+        response
+    }
+
+    fn finish(&self, wrec: WrapperReceipt, base_name: &str, script_sha: &str) -> Receipt {
+        let stage = self.stage;
+        let out_abs = self.out_abs;
+        let allow_partial = self.allow_partial;
+        let started_unix_ms = self.started_unix_ms;
+        let expect_layers = self.output.expect_layers;
+        let width_mm = self.output.width_mm;
+        let do_audit = self.output.audit || expect_layers.is_some();
+        let win_counts = window_counts(&wrec);
+        if wrec.windows_after.is_none() || (wrec.plot_counts.is_some() && wrec.reopened.is_none()) {
+            return Receipt::err(
+                Some("run-py"),
+                8,
+                "window_count_unknown",
+                "verify",
+                "Cannot count Origin windows",
+                "Check the project in Origin",
+            );
+        }
+
+        if let Some(after) = wrec.windows_after.max(wrec.reopened)
+            && after > 12
+        {
+            let mut r = Receipt::err(
+                Some("run-py"),
+                8,
+                "window_limit",
+                "verify",
+                format!(
+                    "Origin project contains {after} windows, exceeding Learning Edition limit of 12"
+                ),
+                "consolidate data into fewer workbooks/sheets so total windows <= 12",
+            );
+            r.windows = Some(win_counts);
+            return r;
+        }
+
+        // 8. 核验四件套产物存在性、新鲜度与文件头真实性。
+        let expected = [
+            ("opju", format!("{base_name}.opju")),
+            ("png", format!("{base_name}.png")),
+            ("pdf", format!("{base_name}.pdf")),
+            ("svg", format!("{base_name}.svg")),
+        ];
+        let mut verified_entries: Vec<ArtifactEntry> = Vec::new();
+        let mut png_bytes: Option<Vec<u8>> = None;
+        let mut svg_bytes: Option<Vec<u8>> = None;
+        let mut pdf_bytes: Option<Vec<u8>> = None;
+
+        for (kind, fname) in &expected {
+            let p = stage.join(fname);
+            let meta = match fs::symlink_metadata(&p) {
+                Ok(m) if m.is_file() => m,
+                _ => {
+                    if allow_partial {
+                        continue;
+                    }
+                    let hint = if *kind == "pdf" || *kind == "svg" {
+                        "ensure expGraph passes path:= and filename:= separately (never put full path in filename:=)"
+                    } else {
+                        "verify script writes all 4 outputs (<base_name>.opju/.png/.pdf/.svg) into ORIGIN2027_OUT_DIR"
+                    };
+                    let mut r = Receipt::err(
+                        Some("run-py"),
+                        9,
+                        "missing_artifact",
+                        "verify",
+                        format!(
+                            "expected output '{}' was not created in '{}'",
+                            fname,
+                            out_abs.display()
+                        ),
+                        hint,
+                    );
+                    r.windows = Some(win_counts);
+                    return r;
+                }
+            };
+            let mtime_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            // 允许 1500 ms 文件系统时间戳粒度缓冲，但严防旧产物冒充本轮结果。
+            if mtime_ms + 1500 < started_unix_ms {
+                let mut r = Receipt::err(
+                    Some("run-py"),
+                    9,
+                    "stale_artifact",
+                    "verify",
+                    format!(
+                        "artifact '{fname}' mtime ({mtime_ms}) is older than run start ({started_unix_ms})"
+                    ),
+                    "ensure script overwrites target files during this run (overwrite:=replace)",
+                );
+                r.windows = Some(win_counts);
+                return r;
+            }
+            let bytes = match fs::read(&p) {
+                Ok(b) if !b.is_empty() => b,
+                _ => {
+                    let mut r = Receipt::err(
+                        Some("run-py"),
+                        9,
+                        "format_invalid",
+                        "verify",
+                        format!("artifact '{fname}' is empty or unreadable"),
+                        "verify Origin export succeeded",
+                    );
+                    r.windows = Some(win_counts);
+                    return r;
+                }
+            };
+
+            if let Err((err_code, msg, hint)) = verify_artifact_magic(kind, &bytes) {
+                let mut r = Receipt::err(Some("run-py"), 9, err_code, "verify", msg, hint);
+                r.windows = Some(win_counts);
+                return r;
+            }
+
+            let digest = sha256_hex(&bytes);
+            verified_entries.push(ArtifactEntry {
+                kind: (*kind).to_owned(),
+                file: fname.clone(),
+                bytes: bytes.len() as u64,
+                sha256: digest,
+                last_write_unix_ms: mtime_ms,
+            });
+
+            match *kind {
+                "png" => png_bytes = Some(bytes),
+                "svg" => svg_bytes = Some(bytes),
+                "pdf" => pdf_bytes = Some(bytes),
+                _ => {}
+            }
+        }
+
+        if verified_entries.is_empty() || (do_audit && png_bytes.is_none()) {
+            return Receipt::err(
+                Some("run-py"),
+                9,
+                "missing_artifact",
+                "verify",
+                "Expected at least one artifact and a PNG when auditing",
+                "Call export_graph(graph) in the script",
+            );
+        }
+        for (i, entry) in verified_entries.iter().enumerate() {
+            if let Err(e) = publish(stage, out_abs, &entry.file) {
+                let mut r = Receipt::err(
+                    Some("run-py"),
+                    9,
+                    "publish_failed",
+                    "publish",
+                    format!("Cannot publish {}: {e}", entry.file),
+                    "Check the listed files and use a fresh output name. Existing files were not replaced.",
+                );
+                r.artifacts = verified_entries[..i].to_vec();
+                return r;
+            }
+        }
+        // 9. 如启用 --audit，则在同进程纯 Rust 离线完成几何体检（不额外拉进程）。
+        let mut audit_env = None;
+        let mut audit_failed_code: Option<&'static str> = None;
+        if do_audit && let Some(ref png) = png_bytes {
+            match audit::run_audit(
+                png,
+                svg_bytes.as_deref(),
+                pdf_bytes.as_deref(),
+                "pre1",
+                width_mm,
+                expect_layers,
+            ) {
+                Ok(env) => {
+                    if env.status == "fail" {
+                        audit_failed_code = Some("audit_failed");
+                    } else if env.status == "incomplete" {
+                        audit_failed_code = Some("audit_incomplete");
+                    }
+                    audit_env = Some(env);
+                }
+                Err(msg) => {
+                    let mut r = Receipt::err(
+                        Some("run-py"),
+                        10,
+                        "audit_error",
+                        "audit",
+                        msg,
+                        "inspect exported PNG/SVG/PDF files",
+                    );
+                    r.windows = Some(win_counts);
+                    r.artifacts = verified_entries;
+                    return r;
+                }
+            }
+        }
+
+        let finished_unix_ms = now_unix_ms();
+
+        if let Some(acode) = audit_failed_code {
+            let mut r = Receipt::err(
+                Some("run-py"),
+                10,
+                acode,
+                "audit",
+                format!("preflight audit returned '{acode}'; inspect audit.report.issues"),
+                "fix reported hard-gate issues (blank canvas, layer overlap, or missing evidence) and re-run",
+            );
+            r.windows = Some(win_counts);
+            r.artifacts = verified_entries;
+            r.audit = audit_env;
+            return r;
+        }
+
+        let mut receipt = Receipt::ok(
+            "run-py",
+            Some(serde_json::json!({
+                "graph": wrec.graph,
+                "origin_pid":wrec.pid,
+                "origin_version":wrec.origin_version,
+                "engine":wrec.engine,"compatibility":wrec.compatibility,
+                "plot_counts":wrec.plot_counts,
+                "out_dir":out_abs,
+                "verified_rows":wrec.verified_rows,
+                "verified_display_rows":wrec.verified_display_rows,
+                "sheets":wrec.sheets,
+                "script_sha256": script_sha,
+                "started_unix_ms": started_unix_ms,
+                "finished_unix_ms": finished_unix_ms,
+                "replayed": false,
+                "layer_frames_pct": wrec.layer_frames_pct,
+            })),
+        );
+        receipt.windows = Some(win_counts);
+        receipt.artifacts = verified_entries;
+        receipt.audit = audit_env;
+        receipt
+    }
+}
+
 fn publish(stage: &Path, dest: &Path, file: &str) -> std::io::Result<()> {
     publish_as(stage.join(file), dest.join(file))
 }
@@ -1028,6 +1116,23 @@ fn publish_as(from: PathBuf, to: PathBuf) -> std::io::Result<()> {
     tempfile::TempPath::try_from_path(from)?
         .persist_noclobber(to)
         .map_err(|e| e.error)
+}
+
+pub(crate) fn files_match(dir: &Path, stem: &str, files: &[ArtifactEntry]) -> bool {
+    files.len() == 4
+        && files
+            .iter()
+            .zip(["opju", "png", "pdf", "svg"])
+            .all(|(entry, ext)| {
+                let name = format!("{stem}.{ext}");
+                if entry.file != name || entry.kind != ext || entry.bytes == 0 {
+                    return false;
+                }
+                let path = dir.join(name);
+                fs::symlink_metadata(&path)
+                    .is_ok_and(|meta| meta.is_file() && meta.len() == entry.bytes)
+                    && fs::read(&path).is_ok_and(|bytes| sha256_hex(&bytes) == entry.sha256)
+            })
 }
 
 fn replay(cache: &Path, dir: &Path, stem: &str, key: &str) -> Option<Receipt> {
@@ -1050,19 +1155,8 @@ fn replay(cache: &Path, dir: &Path, stem: &str, key: &str) -> Option<Receipt> {
     {
         return None;
     }
-    for (entry, ext) in r.artifacts.iter().zip(["opju", "png", "pdf", "svg"]) {
-        let name = format!("{stem}.{ext}");
-        if entry.file != name || entry.kind != ext {
-            return None;
-        }
-        let path = dir.join(name);
-        let meta = fs::symlink_metadata(&path).ok()?;
-        if !meta.is_file()
-            || meta.len() != entry.bytes
-            || sha256_hex(&fs::read(path).ok()?) != entry.sha256
-        {
-            return None;
-        }
+    if !files_match(dir, stem, &r.artifacts) {
+        return None;
     }
     let result = r.result.as_mut()?.as_object_mut()?;
     result.insert("replayed".into(), true.into());
@@ -1081,8 +1175,8 @@ fn verify_artifact_magic(
         "opju" if (bytes.len() < 64 || !bytes.starts_with(b"CPYUA ")) => {
             return Err((
                 "format_invalid",
-                "OPJU file does not start with valid OriginPro 2027 'CPYUA ' header".to_owned(),
-                "save project using op.save(path) inside OriginPro 2027",
+                "OPJU file does not start with valid OriginPro 'CPYUA ' header".to_owned(),
+                "save project using op.save(path) inside OriginPro",
             ));
         }
         "png" if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") => {
@@ -1124,7 +1218,7 @@ fn verify_artifact_magic(
                 return Err((
                     "format_invalid",
                     "SVG file does not contain <svg root element".to_owned(),
-                    "export SVG from OriginPro 2027",
+                    "export SVG from OriginPro",
                 ));
             }
             if !text.contains("Generated by Origin")
@@ -1133,7 +1227,7 @@ fn verify_artifact_magic(
                 return Err((
                     "origin_unverified",
                     "SVG file lacks OriginPro provenance marker ('Generated by Origin' / olab namespace)".to_owned(),
-                    "SVG must be exported natively by OriginPro 2027 via expGraph type:=svg",
+                    "SVG must be exported natively by OriginPro via expGraph type:=svg",
                 ));
             }
         }

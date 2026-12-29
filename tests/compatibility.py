@@ -1,0 +1,73 @@
+"""Offline routing, startup isolation and read-only project probes. No Origin license needed."""
+import ast
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ASSETS = Path(__file__).resolve().parents[1] / "assets"
+SOURCE = "\n".join((ASSETS / f).read_text(encoding="utf-8") for f in ("legacy.py", "runner.py"))
+SCOPE = {"__MODULES__": [], "__JOB_JSON__": ""}
+exec(compile(SOURCE.rsplit("\n_main()", 1)[0], "wrapper.py", "exec"), SCOPE)
+
+
+class EngineTests(unittest.TestCase):
+    def route(self, version, engine="auto", modern=True):
+        """Use version stand-ins to verify selection only, never emulate plotting."""
+        self.rec = {}
+        po = SimpleNamespace(LT_get_var=lambda _: version, LT_execute=None, Save=None,
+                             PGTYPE_WKS=2, PGTYPE_GRAPH=3)
+        op = SimpleNamespace(**{key: lambda: None for key in
+                               "new open pages new_book new_graph save find_graph lt_exec lt_float".split()})
+        with patch.dict(sys.modules, {"PyOrigin": po, "originpro": op if modern else None}):
+            selected = SCOPE["_backend"](engine, self.rec)
+        self.assertEqual(selected is op, self.rec["engine"] == "originpro")
+        return self.rec["engine"]
+
+    def test_python37_grammar(self):
+        for source in (SOURCE, (ASSETS / "plot.py").read_text(encoding="utf-8")):
+            ast.parse(source, feature_version=(3, 7))
+
+    def test_versions_and_b_releases(self):
+        for version in (9.7, 9.75):
+            self.assertEqual(self.route(version), "pyorigin")
+            self.assertEqual(self.rec["compatibility"], "unverified")
+        for version in (9.8, 9.85, 9.9, 9.95, 10.0, 10.05, 10.1, 10.15, 10.2, 10.25, 10.3, 10.35, 10.400137, 10.5):
+            with self.subTest(version=version):
+                self.assertEqual(self.route(version), "originpro")
+                self.assertEqual(self.rec["compatibility"] == "tested-family", version == 10.400137)
+                self.assertEqual(self.route(version, modern=False), "pyorigin")
+                self.assertEqual(self.route(version, "pyorigin"), "pyorigin")
+
+    def test_no_silent_switch_for_explicit_engine(self):
+        with self.assertRaises(ImportError):
+            self.route(10.4, "originpro", modern=False)
+        self.assertEqual(self.rec["error_code"], "engine_unavailable")
+        for bad in (9.69, 0, float("nan")):
+            with self.assertRaises(RuntimeError):
+                self.route(bad)
+            self.assertEqual(self.rec["error_code"], "unsupported_origin")
+
+    def test_fail_closed_on_preexisting_pid(self):
+        rec = {}
+        SCOPE["_render"](dict(run_id="a", script_file="", out_dir="", base_name="a",
+                              desktop_pids=[SCOPE["os"].getpid()]), rec, True)
+        self.assertEqual(rec["error_code"], "desktop_refused")
+        self.assertNotIn("private_instance", rec)
+
+    def test_legacy_open_only_allows_readonly(self):
+        self.route(9.7)
+        calls = []
+        with patch.dict(sys.modules, {"PyOrigin": SimpleNamespace(
+                LT_execute=lambda text: None, LT_get_var=None, Save=None, PGTYPE_WKS=2,
+                PGTYPE_GRAPH=3, Load=lambda *args: calls.append(args) or False)}):
+            op = SCOPE["_LegacyOrigin"]()
+            with self.assertRaises(ValueError):
+                op.open("demo.opju", readonly=False)
+            self.assertFalse(op.open("demo.opju", readonly=True))
+        self.assertEqual(calls, [("demo.opju", True)])
+
+
+if __name__ == "__main__":
+    unittest.main()

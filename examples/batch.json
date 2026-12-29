@@ -1,0 +1,6 @@
+{
+  "jobs": [
+    {"name": "overview", "csv": "demo.csv", "kind": "line-symbol", "x": "time", "y": ["reference", "response"], "xlabel": "Time (s)", "ylabel": "Response"},
+    {"name": "detail", "csv": "demo.csv", "kind": "line", "x": "time", "y": ["response"], "max_y_error": 0.05}
+  ]
+}

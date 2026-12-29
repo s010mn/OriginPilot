@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 import ast
+import hashlib
+import sys
 import json
 import os
 import traceback
@@ -46,8 +48,11 @@ def _check_ast(src, filename):
             if isinstance(node.func, ast.Attribute):
                 if node.func.attr in BANNED_OS_ATTRS and isinstance(node.func.value, ast.Name) and node.func.value.id == "os":
                     return ("forbidden_call", f"forbidden call 'os.{node.func.attr}'", node.lineno, node.col_offset + 1)
-                if node.func.attr == "lt_exec" and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
-                    low = node.args[0].value.lower()
+                if node.func.attr == "lt_exec" and node.args:
+                    literal = getattr(node.args[0], "value", getattr(node.args[0], "s", None))
+                    if not isinstance(literal, str):
+                        continue
+                    low = literal.lower()
                     for pat in BANNED_LT:
                         if pat in low:
                             return ("forbidden_lt", f"forbidden LabTalk verb '{pat}' inside lt_exec", node.lineno, node.col_offset + 1)
@@ -94,17 +99,42 @@ def _write_receipt(path, payload):
     os.replace(tmp, path)
 
 
-def _main():
-    with open(JOB_PATH, "r", encoding="utf-8") as fh:
-        job = json.load(fh)
+def _backend(request, rec):
+    """按版本和有效接口选择后端，开始执行后不切换。"""
+    import PyOrigin
+    version = float(PyOrigin.LT_get_var("@V"))
+    rec["origin_version"] = version
+    rec["python"] = sys.version.split()[0]
+    if not version >= 9.7:
+        rec["error_code"] = "unsupported_origin"
+        raise RuntimeError("Origin 2020 or later is required (registered COM server @V < 9.7)")
+    rec["compatibility"] = "tested-family" if 10.4 <= version < 10.5 else "unverified"
+    if request == "originpro" or (request == "auto" and version >= 9.8):
+        try:
+            import originpro
+            for attr in ("new", "open", "pages", "new_book", "new_graph", "save", "find_graph", "lt_exec", "lt_float"):
+                if not callable(getattr(originpro, attr, None)):
+                    raise ImportError("originpro lacks " + attr)
+        except ImportError:
+            if request == "originpro":
+                rec["error_code"] = "engine_unavailable"
+                raise
+        else:
+            rec["engine"] = "originpro"
+            return originpro
+    rec["engine"] = "pyorigin"
+    return _LegacyOrigin()
+
+
+def _render(job, rec, reset):
+    """每个工程以独立命名空间执行，复用同一私有 Origin 进程。"""
 
     run_id = job["run_id"]
     script_path = job["script_file"]
     out_dir = job["out_dir"]
     base_name = job["base_name"]
-    receipt_path = job["receipt_path"]
 
-    rec = {
+    rec.update({
         "run_id": run_id,
         "ok": False,
         "error_code": None,
@@ -117,29 +147,34 @@ def _main():
         "windows_clean": None,
         "windows_after": None,
         "layer_frames_pct": [],
-    }
+    })
 
-    src = job["source"]
     rec["pid"] = os.getpid()
     if rec["pid"] in job["desktop_pids"]:
         rec.update(error_code="desktop_refused", error_message="Refusing to run in a pre-existing Origin process")
-        _write_receipt(receipt_path, rec)
         return
 
     rec["private_instance"] = True
+    if job.get("source_file"):
+        data = Path(job["source_file"]).read_bytes()
+        if hashlib.sha256(data).hexdigest() != job["source_sha256"]:
+            raise RuntimeError("Prepared input changed before rendering")
+        src = data.decode("utf-8")
+        del data
+    else:
+        src = job["source"]
     bad = _check_ast(src, script_path)
     if bad is not None:
         rec["error_code"], rec["error_message"], rec["line"], rec["column"] = bad
-        _write_receipt(receipt_path, rec)
         return
 
 
-    expected = None
+    expected = expected_display = None
 
-    def export_graph(gp, width=2400, *, columns=None):
+    def export_graph(gp, width=2400, *, columns=None, display=None):
         """保存可编辑工程和同名 PNG、PDF、SVG。"""
-        nonlocal expected
-        expected = columns
+        nonlocal expected, expected_display
+        expected, expected_display = columns, display
         gp.activate()
         stem = Path(out_dir) / base_name
         if not op.save(str(stem) + ".opju"):
@@ -159,18 +194,23 @@ def _main():
         rec["plot_counts"] = [len(layer.plot_list()) for g in op.pages("g") for layer in g]
 
     try:
-        import originpro as op
-        rec["origin_version"] = op.lt_float("@V")
-        if not 10.4 <= rec["origin_version"] < 10.5:
-            raise RuntimeError("OriginPro 2027 is required. Check the registered Origin COM version.")
+        op = _backend(job["engine"], rec)
+        if reset:
+            op.new()
         rec["windows_before"] = _count_windows(op)
+        if reset and rec["windows_before"] == 1:
+            books = list(op.pages("w"))
+            if len(books) == 1 and all(sheet.rows == 0 for sheet in books[0]):
+                books[0].destroy()
+            del books
+        rec["windows_clean"] = _count_windows(op)
+        if reset and rec["windows_clean"] != 0:
+            raise RuntimeError("Origin did not provide an empty project between jobs")
         if job["probe"]:
             if job["project"]:
                 if not op.open(job["project"], readonly=True):
                     raise RuntimeError("Origin could not open this project")
                 describe_project()
-            import sys
-            rec["python"] = sys.version.split()[0]
             rec["ok"] = True
             return
 
@@ -183,6 +223,7 @@ def _main():
         ns = {
             "__name__": "__main__",
             "__file__": script_path,
+            "op": op,
             "export_graph": export_graph,
             "ORIGIN2027_OUT_DIR": out_dir,
             "ORIGIN2027_DEST_DIR": job["destination"],
@@ -205,13 +246,21 @@ def _main():
             rec["reopened"] = _count_windows(op)
             describe_project()
             if expected is not None:
-                ws = next(op.pages("w"))[0]
+                book = next(op.pages("w"))
+                ws = book[0]
                 if rec["plot_counts"] != [len(expected) - 1]:
                     raise RuntimeError("Curve count changed after reopening the OPJU")
                 for i, column in enumerate(expected):
                     if ws.to_list(i) != column:
                         raise RuntimeError(f"Column {i} changed after reopening the OPJU")
                 rec["verified_rows"] = len(expected[0])
+                if expected_display is not None:
+                    if ws.name != "Raw" or book[1].name != "Display":
+                        raise RuntimeError("Could not find Raw and Display sheets")
+                    for i, column in enumerate(expected_display):
+                        if book[1].to_list(i) != column:
+                            raise RuntimeError(f"Display column {i} changed after reopening the OPJU")
+                    rec["verified_display_rows"] = len(expected_display[0])
             if not any(rec["plot_counts"]):
                 raise RuntimeError("Reopened OPJU has no plotted series")
         rec["ok"] = True
@@ -222,7 +271,7 @@ def _main():
         rec["column"] = exc.offset
         rec["traceback"] = traceback.format_exc()
     except BaseException as exc:
-        rec["error_code"] = "python_exception"
+        rec["error_code"] = rec.get("error_code") or "python_exception"
         rec["error_message"] = f"{type(exc).__name__}: {exc}"
         tb = exc.__traceback__
         while tb is not None:
@@ -232,8 +281,32 @@ def _main():
         rec["traceback"] = traceback.format_exc()
         if "op" in locals():
             rec["windows_after"] = _count_windows(op)
+
+def _main():
+    """批次中遇错立即停止，顶层回执始终带有运行标识与进程归属。"""
+    with open(JOB_PATH, "r", encoding="utf-8") as fh:
+        job = json.load(fh)
+    rec = {}
+    done = []
+    try:
+        if job.get("batch"):
+            for index, item in enumerate(job["batch"]):
+                rec = {}
+                _render({**job, **item}, rec, index > 0)
+                if not rec["ok"]:
+                    rec["error_message"] = f'{item["base_name"]}: {rec["error_message"]}'
+                    return
+                done.append(dict(rec, base_name=item["base_name"]))
+                # 释放脚本全局命名空间及 Python 和 COM 的循环引用。
+                import gc
+                gc.collect()
+            rec["items"] = done
+        else:
+            _render(job, rec, False)
+    except BaseException as exc:
+        rec.update(ok=False, error_code="python_exception", error_message=str(exc), traceback=traceback.format_exc())
     finally:
-        _write_receipt(receipt_path, rec)
+        _write_receipt(job["receipt_path"], rec)
 
 
 _main()

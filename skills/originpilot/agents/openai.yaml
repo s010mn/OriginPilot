@@ -1,4 +1,4 @@
 interface:
   display_name: "OriginPilot"
-  short_description: "用 OriginPro 2027 绘制 CSV、核对可编辑工程并导出图件"
+  short_description: "用 OriginPro 单张或批量绘制 CSV，核对工程和图片"
   default_prompt: "使用 $originpilot 把我的 CSV 画成 Origin 曲线图，保存可编辑工程并检查导出结果。"

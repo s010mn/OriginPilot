@@ -1,8 +1,11 @@
 mod audit;
+mod batch;
 mod com;
+mod envelope;
 mod gate;
 mod plot;
 mod sandbox;
+mod scan;
 mod types;
 mod watch;
 
@@ -14,7 +17,7 @@ use types::Receipt;
 #[command(
     name = "origin2027",
     version,
-    about = "OriginPilot | OriginPro 2027 绘图、导出与检查。先运行 doctor，绘图用 plot。"
+    about = "OriginPilot | OriginPro 2020+ 绘图、导出与检查。先运行 doctor，绘图用 plot。"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -57,13 +60,17 @@ enum Commands {
         #[arg(long, default_value_t = 20)]
         timeout: u64,
     },
-    /// 在独立的 Origin 中检测 COM、Python 和 originpro。
+    /// 在独立的 Origin 中检测 COM、Python 和绘图接口。
     Doctor {
+        #[arg(long, value_enum, default_value_t)]
+        engine: Engine,
         #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..))]
         timeout: u64,
     },
     /// 在全新实例里只读打开可信 OPJU，列出工作表行列数和各层曲线数。
     Inspect {
+        #[arg(long, value_enum, default_value_t)]
+        engine: Engine,
         project: PathBuf,
         #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..))]
         timeout: u64,
@@ -79,6 +86,8 @@ enum Commands {
         #[command(flatten)]
         output: Output,
     },
+    /// 预检整份 JSON 清单，在同一个后台实例依次绘图，全部通过后发布到新目录。
+    Batch(batch::Args),
     /// 在独立 Origin 实例中执行可信 Python 绘图脚本。
     RunPy {
         #[arg(long)]
@@ -88,6 +97,14 @@ enum Commands {
         /// 允许缺少部分格式，仍须生成至少一个有效产物。
         #[arg(long)]
         allow_partial: bool,
+    },
+    /// 一次检查多个 PNG，按输入顺序报告空图、近空图、尺寸和 SHA-256。
+    Scan {
+        /// 从标准输入逐行读取路径数组，每行返回一条独立 JSON 回执。
+        #[arg(long, conflicts_with = "files")]
+        jsonl: bool,
+        #[arg(required_unless_present="jsonl",num_args=1..)]
+        files: Vec<PathBuf>,
     },
     /// 离线检查 PNG、SVG、PDF 的图层、边界和文字。
     Audit {
@@ -104,8 +121,20 @@ enum Commands {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, clap::ValueEnum, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    #[default]
+    Auto,
+    Originpro,
+    Pyorigin,
+}
+
 #[derive(clap::Args, Debug)]
 pub struct Output {
+    /// auto 优先使用 originpro，2020 系列用 PyOrigin。显式指定时禁止切换。
+    #[arg(long, value_enum, default_value_t)]
+    engine: Engine,
     /// 输出目录。同名文件存在时拒绝覆盖。
     #[arg(long, default_value = "out")]
     out_dir: PathBuf,
@@ -212,7 +241,7 @@ fn main() {
                         "usage",
                         "args",
                         e.to_string().trim().to_owned(),
-                        "run 'origin2027 --help' for supported subcommands: doctor, plot, inspect, run-py, audit, status, dismiss, doc, lt",
+                        "run 'origin2027 --help' for supported subcommands: doctor, plot, batch, inspect, run-py, scan, audit, status, dismiss, doc, lt",
                     );
                     std::process::exit(emit_receipt(&r));
                 }
@@ -227,7 +256,7 @@ fn main() {
             "usage",
             "args",
             "missing subcommand",
-            "use one of: doctor, plot, inspect, run-py, audit, status, dismiss, doc, lt",
+            "use one of: doctor, plot, batch, inspect, run-py, scan, audit, status, dismiss, doc, lt",
         );
         std::process::exit(emit_receipt(&r));
     };
@@ -246,10 +275,15 @@ fn main() {
             lock_timeout,
             timeout,
         } => emit_receipt(&handle_lt(exec, get_str, get_var, lock_timeout, timeout)),
-        Commands::Doctor { timeout } => emit_receipt(&sandbox::probe(None, timeout)),
-        Commands::Inspect { project, timeout } => {
-            emit_receipt(&sandbox::probe(Some(project), timeout))
+        Commands::Doctor { timeout, engine } => {
+            emit_receipt(&sandbox::probe(None, timeout, engine))
         }
+        Commands::Inspect {
+            project,
+            timeout,
+            engine,
+        } => emit_receipt(&sandbox::probe(Some(project), timeout, engine)),
+        Commands::Batch(args) => emit_receipt(&batch::run(args)),
         Commands::Plot {
             plot,
             output,
@@ -288,6 +322,13 @@ fn main() {
             &output,
             allow_partial,
         )),
+        Commands::Scan { files, jsonl } => {
+            if jsonl {
+                scan::serve()
+            } else {
+                emit_receipt(&scan::run(files))
+            }
+        }
         Commands::Audit {
             png,
             svg,
@@ -338,7 +379,7 @@ fn handle_status(lock_timeout: u64, timeout: u64) -> Receipt {
             "origin_not_open",
             "probe",
             "no Origin64.exe process found in current Windows session",
-            "open OriginPro 2027 desktop window first",
+            "open OriginPro desktop window first",
         );
         r.elapsed_ms = started.elapsed().as_millis() as u64;
         return r;
@@ -385,7 +426,7 @@ fn handle_status(lock_timeout: u64, timeout: u64) -> Receipt {
                 "timeout",
                 "probe",
                 format!("Origin COM status query timed out after {timeout}s"),
-                "check if OriginPro 2027 has a modal dialog blocking COM and run 'origin2027 dismiss'",
+                "check if OriginPro has a modal dialog blocking COM and run 'origin2027 dismiss'",
             );
             r.lock_wait_ms = lock_wait_ms;
             r.modal_alerts = s.modal_alerts;
@@ -417,7 +458,7 @@ fn handle_status(lock_timeout: u64, timeout: u64) -> Receipt {
                     wr.error.as_deref().unwrap_or("com_error"),
                     "probe",
                     wr.detail.unwrap_or_else(|| "COM status failed".to_owned()),
-                    "verify OriginPro 2027 COM automation is responsive",
+                    "verify OriginPro COM automation is responsive",
                 );
                 r.lock_wait_ms = lock_wait_ms;
                 r.elapsed_ms = started.elapsed().as_millis() as u64;
@@ -459,7 +500,7 @@ fn handle_dismiss(lock_timeout: u64) -> Receipt {
             "origin_not_open",
             "probe",
             "no Origin64.exe process found in current Windows session",
-            "open OriginPro 2027 desktop window first",
+            "open OriginPro desktop window first",
         );
         r.elapsed_ms = started.elapsed().as_millis() as u64;
         return r;
@@ -580,7 +621,7 @@ fn handle_lt(
             "origin_not_open",
             "probe",
             "no Origin64.exe process found",
-            "open OriginPro 2027 desktop window first",
+            "open OriginPro desktop window first",
         );
         r.elapsed_ms = started.elapsed().as_millis() as u64;
         return r;
@@ -634,7 +675,7 @@ fn handle_lt(
                 "timeout",
                 "execute",
                 format!("LabTalk query timed out after {timeout}s"),
-                "check OriginPro 2027 status",
+                "check OriginPro status",
             );
             r.lock_wait_ms = lock_wait_ms;
             r.modal_alerts = s.modal_alerts;

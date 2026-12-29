@@ -2,6 +2,8 @@
 param(
     [string]$Exe = "$PSScriptRoot\..\target\release\origin2027.exe",
     [string]$Destination = (Join-Path ([IO.Path]::GetTempPath()) ("OriginPilot-" + [guid]::NewGuid())),
+    [ValidateSet('auto','originpro','pyorigin')][string]$Engine = 'auto',
+    [ValidateRange(1,7200)][int]$Timeout = 300,
     [switch]$AllKinds
 )
 $ErrorActionPreference = 'Stop'
@@ -14,6 +16,9 @@ if (Test-Path -LiteralPath $Destination) { throw 'Choose a fresh test directory.
 $dir = (New-Item -ItemType Directory -Path $Destination).FullName
 
 function Invoke-OriginTest([int]$ExpectedCode, [string[]]$Arguments) {
+    if ($Arguments[0] -in 'doctor','plot','batch','inspect','run-py') {
+        $Arguments += @('--engine',$Engine,'--timeout',"$Timeout")
+    }
     $json = & $exePath @Arguments
     $code = $LASTEXITCODE
     $r = $json | ConvertFrom-Json
@@ -36,6 +41,8 @@ function Test-OriginFiles($receipt) {
 }
 $probe = Invoke-OriginTest 0 @('doctor')
 if (!$probe.result.isolated) { throw 'Expected private Origin process' }
+if ($Engine -ne 'auto' -and $probe.result.engine -ne $Engine) { throw 'Backend changed unexpectedly' }
+Write-Output "Origin $($probe.result.origin_version) / $($probe.result.engine) / Python $($probe.result.python)"
 $kinds = if ($AllKinds) { 'line-symbol','line','scatter','column' } else { 'line-symbol' }
 foreach ($kind in $kinds) {
     $name = "曲线 $kind"
@@ -70,7 +77,32 @@ $bytes[0] = $bytes[0] -bxor 1
 [IO.File]::WriteAllBytes($changedFile, $bytes)
 $mismatch = Invoke-OriginTest 9 (($cmd | ForEach-Object { if ($_ -eq $dir) { $tamper } else { $_ } }) + '--reuse')
 if ($mismatch.error -ne 'reuse_mismatch') { throw 'Modified SVG was reused' }
-$custom = Invoke-OriginTest 0 @('run-py','--script-file',(Join-Path $examples 'curve.py'),'--base-name','custom','--out-dir',$dir,'--audit')
-Test-OriginFiles $custom
-if (($custom.result.plot_counts -join ',') -ne '1') { throw 'Expected one curve' }
+if ($probe.result.engine -eq 'originpro') {
+    $custom = Invoke-OriginTest 0 @('run-py','--script-file',(Join-Path $examples 'curve.py'),'--base-name','custom','--out-dir',$dir,'--audit')
+    Test-OriginFiles $custom
+    if (($custom.result.plot_counts -join ',') -ne '1') { throw 'Expected one curve' }
+}
+$bundle = Join-Path $dir '多图'
+$batchArgs = @('batch',(Join-Path $examples 'batch.json'),'--out-dir',$bundle,'--reuse')
+$plan = Invoke-OriginTest 0 ($batchArgs + '--dry-run')
+if (!$plan.result.dry_run -or (Test-Path -LiteralPath $bundle)) { throw 'Dry run produced output' }
+$batch = Invoke-OriginTest 0 $batchArgs
+$jobs = $batch.result.jobs
+if ($batch.result.replayed -or $batch.artifacts.Count -ne 8 -or $jobs.Count -ne 2 -or
+    $jobs[0].verified_rows -ne 9 -or $jobs[1].verified_rows -ne 9 -or
+    $jobs[1].verified_display_rows -ne $jobs[1].plot.display.rows -or
+    $jobs[0].plot_counts[0] -ne 2 -or $jobs[1].plot_counts[0] -ne 1) { throw 'Unexpected batch' }
+foreach ($item in $batch.artifacts) {
+    if ((Get-FileHash -LiteralPath (Join-Path $bundle $item.file)).Hash -ne $item.sha256) { throw "Bad file $($item.file)" }
+}
+$again = Invoke-OriginTest 0 $batchArgs
+if (!$again.result.replayed -or $again.result.origin_pid -or $again.run_id -ne $batch.run_id) { throw 'Failed batch reuse' }
+$scan = Invoke-OriginTest 0 @('scan',"$bundle/overview.png","$bundle/detail.png")
+if ($scan.result.total -ne 2 -or $scan.result.files[0].width -ne 2400) { throw 'Unexpected scan' }
+$batchCopy = Join-Path $dir 'batch-copy'
+Copy-Item -LiteralPath $bundle -Destination $batchCopy -Recurse
+[IO.File]::AppendAllText("$batchCopy/detail.svg",' ')
+$bad = Invoke-OriginTest 9 @('batch',(Join-Path $examples 'batch.json'),'--out-dir',$batchCopy,'--reuse')
+if ($bad.error -ne 'reuse_mismatch') { throw 'Modified batch reused' }
+Write-Output 'Batch, replay, tamper detection and PNG scan OK'
 Write-Output "OK $dir"
