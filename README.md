@@ -1,8 +1,8 @@
 # OriginPilot
 
-用 Windows 命令行操控实际的 OriginPro。用 CSV 制作标定图、误差棒和残差图，或在已有 OPJU 副本中修改指定图层。每次原生绘图得到可编辑的 OPJU、PNG、PDF 和 SVG，保存后重开工程核对。
+用 Windows 命令行操控实际的 OriginPro。将 CSV 导入工作表，做非线性拟合、扣背景和测峰，绘制多图层、误差棒、三维曲面或等高线，也能在已有 OPJU 副本中修改指定图层。每次原生绘图得到可编辑的 OPJU、PNG、PDF 和 SVG，保存后重开工程核对。
 
-[下载 Windows x64 版](https://github.com/s010mn/OriginPilot/releases/latest) · [双面板科研图实测](docs/RESEARCH.md) · [版本支持范围](docs/COMPATIBILITY.md) · [代理操作说明](skills/originpilot/SKILL.md) · [其他项目对照](docs/COMPARISON.md) · [更新记录](CHANGELOG.md)
+[下载 Windows x64 版](https://github.com/s010mn/OriginPilot/releases/latest) · [组合操作手册](docs/COMPOSE.md) · [实机盲测报告](docs/TRIALS.md) · [双面板科研图实测](docs/RESEARCH.md) · [版本支持范围](docs/COMPATIBILITY.md) · [代理操作说明](skills/originpilot/SKILL.md) · [其他项目对照](docs/COMPARISON.md) · [更新记录](CHANGELOG.md)
 
 ![Origin 原生双面板标定图。上方为两组逐点误差棒与拟合线，下方为带符号残差](docs/calibration.png)
 
@@ -22,6 +22,20 @@ $exe = (Resolve-Path .\originpilot.exe).Path
 ```
 
 在 `out` 下找到 `figure.opju`、`figure.png`、`figure.pdf`、`figure.svg`。示例绘图回执应包含 `"verified_rows":9` 和 `"plot_counts":[2]`。这代表同一图层中有两条曲线。打开 PNG 确认图例、刻度、单位和曲线。再次绘制时加 `--base-name figure2`，默认保留原文件。
+
+## 从多份数据组合一张图
+
+用 [compose](docs/COMPOSE.md) 指定表、计算步骤和图层。以下三个清单可分别执行，原始数据在 [examples](examples) 中。路径相对清单本身。
+
+```powershell
+& $exe compose .\examples\compose.json --dry-run
+& $exe compose .\examples\compose.json --expect-layers 2 --out-dir .\results --base-name response
+& $exe compose .\examples\peaks.json --expect-layers 1 --out-dir .\results --base-name bands
+& $exe compose .\examples\surface.json --expect-layers 1 --out-dir .\results --base-name field
+& $exe inspect .\results\field.opju --rows 2
+```
+
+`fit` 调用 Origin NLFit。峰位、半高宽和积分面积由内置 Python 计算，口径见手册。三维图以完整均匀 XYZ 网格建矩阵，散乱点也可直接画三维散点。保存后重开比对工作表与矩阵。请检查实际导出图的标签、图例、单位和遮挡。三维 SVG 可能含位图。使用 `tools/compose.ps1` 可一次执行并核对三个例子。
 
 ## 拟合、绘图、按指定图层改稿
 
@@ -136,11 +150,14 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 python tests/compatibility.py
 python tests/intervals.py
+python tests/peaks.py
+python tests/samples.py
 cargo build --release --locked
 .\tools\package.ps1
 .\tools\smoke.ps1 -AllKinds
 .\tools\benchmark.ps1 -Trials 5
 .\tools\science.ps1 -Exe .\target\release\origin2027.exe
+.\tools\compose.ps1 -Exe .\target\release\origin2027.exe
 ```
 
 解压版运行实机脚本时加 `-Exe .\origin2027.exe`。OriginPilot 是独立工具，未捆绑 OriginPro 或其许可证。

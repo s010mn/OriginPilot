@@ -1,5 +1,3 @@
-//! 纯离线 PNG 批量检查。仅工作线程持有图像，结果按输入顺序写入。
-
 use crate::{audit::inspect_png, types::Receipt};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -14,7 +12,6 @@ use std::{
 
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
-/// 限制读取量，即使文件在打开后继续增长也不越界。
 fn read_png(path: &Path) -> Result<Vec<u8>, String> {
     let file = File::open(path).map_err(|e| format!("cannot open PNG: {e}"))?;
     let metadata = file
@@ -36,7 +33,6 @@ fn read_png(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// 解码失败时保留已读入文件的指纹，不伪造像素测量值。
 fn scan_file(path: &Path) -> Value {
     let mut row = json!({
         "file": path.to_string_lossy(), "status": "error", "error": null,
@@ -68,7 +64,6 @@ fn scan_file(path: &Path) -> Value {
     row
 }
 
-/// 最多四个工作线程，锁仅用于分配下一个输入及其专属输出槽。
 pub(crate) fn run(paths: Vec<PathBuf>) -> Receipt {
     let started = Instant::now();
     let workers = thread::available_parallelism()
@@ -116,7 +111,6 @@ pub(crate) fn run(paths: Vec<PathBuf>) -> Receipt {
     receipt
 }
 
-/// 常驻模式只接受路径数组。限制每行的读取量，坏请求不影响下一批。
 pub(crate) fn serve() -> i32 {
     use std::io::{self, BufRead, Write};
     const MAX_LINE: u64 = 1024 * 1024;
@@ -236,9 +230,16 @@ mod tests {
         assert_eq!(files[3]["ink"], 51);
         assert_eq!(files[4]["ink"], 0);
         assert!(files[6]["error"].is_string());
-        let audit =
-            crate::audit::run_audit(&fs::read(gray).unwrap(), None, None, "diag1", 140.0, None)
-                .unwrap();
+        let audit = crate::audit::run_audit(
+            &fs::read(gray).unwrap(),
+            None,
+            None,
+            "diag1",
+            140.0,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(audit.status, "fail");
         assert_eq!(audit.report.issues[0].code, "BLANK");
     }

@@ -12,11 +12,15 @@ if ((Test-Path -LiteralPath $stage) -or (Test-Path -LiteralPath $zip) -or (Test-
 New-Item -ItemType Directory -Path $stage | Out-Null
 Copy-Item -LiteralPath $exe -Destination $stage
 Copy-Item -LiteralPath $exe -Destination (Join-Path $stage 'originpilot.exe')
-foreach ($item in @('README.md','CHANGELOG.md','docs\RESEARCH.md','docs\calibration.png','docs\revision.png','examples\calibration.csv','tools\science.ps1','docs\COMPARISON.md','docs\COMPATIBILITY.md','docs\demo.png','docs\comparison.png','examples\batch.json','examples\demo.csv','examples\curve.py','skills\originpilot\SKILL.md','skills\originpilot\agents\openai.yaml','tools\smoke.ps1','tools\benchmark.ps1')) {
+foreach ($item in @('README.md','CHANGELOG.md','tools\compose.ps1','docs\COMPOSE.md','docs\TRIALS.md','examples\compose.json','examples\relaxation.csv','examples\peaks.json','examples\spectrum.csv','examples\surface.json','examples\field.csv','docs\RESEARCH.md','docs\calibration.png','docs\revision.png','examples\calibration.csv','tools\science.ps1','docs\COMPARISON.md','docs\COMPATIBILITY.md','docs\demo.png','docs\comparison.png','examples\batch.json','examples\demo.csv','examples\curve.py','skills\originpilot\SKILL.md','skills\originpilot\agents\openai.yaml','tools\smoke.ps1','tools\benchmark.ps1')) {
     $target = Join-Path $stage $item
     New-Item -Force -ItemType Directory -Path (Split-Path -Parent $target) | Out-Null
     Copy-Item -LiteralPath (Join-Path $root $item) -Destination $target
 }
+$skillDir = Join-Path $stage 'skills\originpilot'
+$references = New-Item -ItemType Directory -Path "$skillDir\references"
+Copy-Item -LiteralPath "$stage\docs\COMPOSE.md" -Destination $references.FullName
+Copy-Item -LiteralPath "$stage\examples" -Destination $skillDir -Recurse
 $bench = Join-Path $stage 'benchmarks'
 New-Item -ItemType Directory -Path $bench | Out-Null
 foreach ($item in @('check_calibration.py','compare_png.py','wave.py','initial.json','release.json')) {

@@ -1,0 +1,51 @@
+{
+  "tables": {
+    "scan": "spectrum.csv"
+  },
+  "steps": [
+    {
+      "op": "peaks",
+      "name": "pk",
+      "table": "scan",
+      "x": "energy",
+      "y": "counts",
+      "baseline": "endpoints",
+      "edge_points": 3,
+      "smooth": 3,
+      "min_height": 0.15,
+      "windows": [
+        [
+          0.4,
+          3.8
+        ],
+        [
+          4,
+          7.6
+        ]
+      ]
+    }
+  ],
+  "layers": [
+    {
+      "xlabel": "Energy (eV)",
+      "ylabel": "Counts (a.u.)",
+      "plots": [
+        {
+          "kind": "line",
+          "table": "scan",
+          "x": "energy",
+          "y": "pk_corrected",
+          "label": "Corrected"
+        },
+        {
+          "kind": "scatter",
+          "table": "pk",
+          "x": "x",
+          "y": "height",
+          "annotate": "x",
+          "label": "Maxima"
+        }
+      ]
+    }
+  ]
+}

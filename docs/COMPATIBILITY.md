@@ -1,6 +1,6 @@
 # Origin 版本与实测范围
 
-CLI 版本为 0.4.0。发行包中的 `originpilot.exe` 和 `origin2027.exe` 是同一个程序。Windows x64 通过 `Origin.Application` 创建后台实例，使用系统已注册的 Origin。`--engine` 选择这个实例内的 Python 接口，不能切换或重注册安装版本。
+CLI 版本为 0.5.0。发行包中的 `originpilot.exe` 和 `origin2027.exe` 是同一个程序。Windows x64 通过 `Origin.Application` 创建后台实例，使用系统已注册的 Origin。`--engine` 选择这个实例内的 Python 接口，不能切换或重注册安装版本。
 
 | Origin 版本 | 默认接口 | 本次证据 |
 |---|---|---|
@@ -13,6 +13,8 @@ CLI 版本为 0.4.0。发行包中的 `originpilot.exe` 和 `origin2027.exe` 是
 [OriginLab 对 2020b 与 2021 接口的说明](https://my.originlab.com/forum/topic.asp?TOPIC_ID=46205)给出了这条分界。旧版路线直接调用 [PyOrigin](https://docs.originlab.com/python/pyorigin/global-functions/createpage/) 创建工作簿和图页，使用 [Load 的只读标志](https://docs.originlab.com/python/pyorigin/global-functions/load/) 重开。两条路线都要求有可用的嵌入式 Python、Origin COM 和原生图形导出功能。具体补丁、许可证、模板和字体可能影响结果。Windows 版本兼容性以 [OriginLab 说明](https://www.originlab.com/index.aspx?go=suppport&pid=1862)为准。
 
 ## 按操作选择接口
+
+`compose` 和 `inspect --rows` 需要 `originpro`，本次只验收了 2027。拟合还取决于内置 NLFit 与所选模型，三维图取决于对应图形模板。请在目标机器上执行 `tools/compose.ps1` 核实。只有 PyOrigin 时仍可使用普通 CSV 绘图和基础工程检查。
 
 `calibrate` 与 `revise` 需要 `originpro`。标定还要有 [LinearFit](https://docs.originlab.com/originpro/classoriginpro_1_1analysis_1_1LinearFit.html) 和完整的分图层与 SVG 导出支持。两条命令只在 2027 上通过实机验收。只有 PyOrigin 的安装返回 `engine_unavailable`，不会回退成近似图。`inspect` 中的轴和图元明细取决于实际接口，`layers:null` 表示该图页缺少细节，仍可查看 `plot_counts` 和工作表结构。
 

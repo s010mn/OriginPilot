@@ -1,5 +1,3 @@
-//! 纯 Rust 印前客观几何体检模块（支持 OriginPro PNG+SVG+PDF、TikZ、Draw.io，无外部 Python 依赖，回执 < 3000 B）。
-
 use crate::types::{AuditCoverage, AuditEnvelope, AuditIssue, AuditReport};
 use roxmltree::{Document, Node};
 use sha2::{Digest, Sha256};
@@ -17,6 +15,7 @@ const MAX_PIXELS: u64 = 32_000_000;
 const MAX_SVG_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PDF_BYTES: usize = 32 * 1024 * 1024;
 const MAX_AUDIT_JSON_BYTES: usize = 2950;
+const MIN_LEGEND_AREA: f64 = 4000.0;
 const ORIGIN_SVG_DOCTYPE: &str = r#"<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">"#;
 
 fn r1(v: f64) -> f64 {
@@ -122,7 +121,6 @@ fn parse_numbers(s: &str) -> Vec<f64> {
 }
 
 fn mat_mul(m1: [f64; 6], m2: [f64; 6]) -> [f64; 6] {
-    // SVG affine matrix [a, b, c, d, e, f]
     [
         m1[0] * m2[0] + m1[2] * m2[1],
         m1[1] * m2[0] + m1[3] * m2[1],
@@ -193,13 +191,11 @@ impl PngStats {
         u64::from(self.w) * u64::from(self.h)
     }
 
-    /// 低于或等于万分之一只提示复核；小图保留单像素提示。
     pub fn sparse(&self) -> bool {
         !self.blank && self.ink <= (self.pixels() / 10_000).max(1)
     }
 }
 
-/// Origin 白底图常有大块连续纯白区域；整块比较仍覆盖每个像素。
 #[inline]
 fn scan_ink<const N: usize>(
     row: &[u8],
@@ -221,7 +217,6 @@ fn scan_ink<const N: usize>(
     }
 }
 
-/// 健壮的 PNG 解码与墨迹/留白统计（支持 RGB/RGBA/Gray/GrayAlpha/Indexed/16-bit/交错，透明黑按白底合成）。
 pub(crate) fn inspect_png(bytes: &[u8]) -> Result<PngStats, String> {
     let mut cursor = Cursor::new(bytes);
     let mut options = png::DecodeOptions::default();
@@ -367,7 +362,6 @@ struct SvgScene {
     ref_lines: Vec<(String, Rect, usize)>,
 }
 
-/// 安全剥离 Origin 固定的 SVG 1.1 公共 DOCTYPE（拒绝带内部子集 `[` 或 `<!ENTITY` 的危险文档）。
 fn sanitize_svg_doctype(src: &str) -> Result<String, String> {
     if src.contains("<!ENTITY") {
         return Err("SVG contains forbidden <!ENTITY declaration".to_owned());
@@ -524,8 +518,7 @@ fn walk_svg(
                     && p[1] < p[5]
                 {
                     let area = (p[2] - p[0]) * (p[5] - p[1]);
-                    // 过滤掉微小的白色符号菱形/小方框，只保留图例级别矩形框。
-                    if area > 4000.0 {
+                    if area > MIN_LEGEND_AREA {
                         scene
                             .legends
                             .push((scope.to_owned(), [p[0], p[1], p[2], p[5]], idx));
@@ -561,7 +554,6 @@ fn walk_svg(
             }
         }
         "polyline" | "line" if !scope.is_empty() && !scope.contains('.') => {
-            // 无 .Plot/.Axis 的独立参考线，用于区分“后画的参考线穿过图例”。
             let bbox = if tag == "line" {
                 if let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
                     attr_f64(node, "x1"),
@@ -815,7 +807,6 @@ fn extract_style_f64(node: Node<'_, '_>, key: &str) -> Option<f64> {
     extract_style_str(node, key).and_then(|v| parse_numbers(v).into_iter().next())
 }
 
-/// 归并同一图例行相邻主串之间的小字号下标。
 fn group_subscripts(runs: &mut [TextRun]) {
     for i in 1..runs.len().saturating_sub(1) {
         let (a, m, b) = (&runs[i - 1], &runs[i], &runs[i + 1]);
@@ -857,7 +848,6 @@ fn is_numeric_label(raw: &str) -> bool {
     has_digit
 }
 
-/// 从任意 PDF 字节中安全提取首页面 `/MediaBox [x0 y0 x1 y1]`（供沙箱和体检复用）。
 pub fn inspect_pdf_mediabox(bytes: &[u8]) -> Option<[f64; 4]> {
     if bytes.len() > MAX_PDF_BYTES || !bytes.starts_with(b"%PDF-") {
         return None;
@@ -883,7 +873,6 @@ struct PdfOriginInfo {
     parsed_classic: bool,
 }
 
-/// 对 Origin 导出的经典 PDF 1.2 子集做安全交叉核对（其它 PDF 版本平滑降级，绝不 panic）。
 fn inspect_pdf_origin(bytes: &[u8]) -> PdfOriginInfo {
     let mediabox = inspect_pdf_mediabox(bytes);
     let mut info = PdfOriginInfo {
@@ -1097,7 +1086,6 @@ fn inspect_pdf_origin(bytes: &[u8]) -> PdfOriginInfo {
                 {
                     info.simsun_decimal_fonts.push(base_font.clone());
                 }
-                // 检查小数点步进与数字步进中位数比值（Times ~0.52，SimSun ~1.00）。
                 let chars: Vec<char> = txt.chars().collect();
                 if let Some(dot_idx) = chars.iter().position(|&c| c == '.')
                     && dot_idx < steps.len()
@@ -1209,7 +1197,6 @@ impl FontBank {
     }
 }
 
-/// 主入口：执行纯 Rust 印前体检并返回紧凑（< 3000 B）的 `AuditEnvelope`。
 pub fn run_audit(
     png_bytes: &[u8],
     svg_bytes: Option<&[u8]>,
@@ -1217,6 +1204,7 @@ pub fn run_audit(
     policy: &str,
     width_mm: f64,
     expect_layers: Option<usize>,
+    native_3d_layers: Option<usize>,
 ) -> Result<AuditEnvelope, String> {
     let mut hasher = Sha256::new();
     hasher.update(png_bytes);
@@ -1257,7 +1245,6 @@ pub fn run_audit(
         legend: "unknown".to_owned(),
     };
 
-    // 1. PNG 画布、空白与触边检测。
     if png_stats.sparse() {
         issues.push(make_issue(
             "SPARSE_INK",
@@ -1287,7 +1274,6 @@ pub fn run_audit(
     let mut tick_triple: Option<[usize; 3]> = None;
     let mut pt_triple: Option<[f64; 3]> = None;
 
-    // 2. SVG 结构、图层重叠、文字碰撞/越界、140mm 字号、宋体刻度、图例遮挡。
     if let Some(sb) = svg_bytes {
         src_list.push("svg".to_owned());
         match parse_svg_scene(sb) {
@@ -1308,7 +1294,6 @@ pub fn run_audit(
                     ]
                 };
 
-                // 2a. 图层检查。
                 if !scene.layers.is_empty() {
                     cov.layers = "measured".to_owned();
                     let mapped_layers: Vec<(usize, Rect)> = scene
@@ -1373,6 +1358,20 @@ pub fn run_audit(
                             }
                         }
                     }
+                } else if let Some(n) = native_3d_layers
+                    && svg_bytes.is_some_and(|svg| svg.windows(6).any(|s| s == b"<image"))
+                {
+                    // OpenGL 三维图以位图嵌入 SVG, 不含二维轴框。图层数来自重开的工程。
+                    cov.layers = "opju".to_owned();
+                    if let Some(exp) = expect_layers
+                        && exp != n
+                    {
+                        let mut issue =
+                            make_issue("LAYER_COUNT_MISMATCH", "fail", "opju", "measured", "page");
+                        issue.reason = Some(format!("got_{n}_expect_{exp}"));
+                        issues.push(issue);
+                    }
+                    issues.push(make_issue("RASTER_3D", "review", "svg", "measured", "page"));
                 } else if let Some(exp) = expect_layers
                     && exp > 0
                 {
@@ -1382,7 +1381,6 @@ pub fn run_audit(
                     issues.push(iss);
                 }
 
-                // 2b. 文字框、140mm 字号、宋体刻度检查。
                 if !scene.runs.is_empty() {
                     let bank = FontBank::load_windows_fonts();
                     let faces = bank.faces();
@@ -1542,7 +1540,6 @@ pub fn run_audit(
                         pt_triple = Some([r2(min_pt), r2(med_pt), r2(max_pt)]);
                     }
 
-                    // 2c. 文本越界与文本两两碰撞检测。
                     let box_vec: Vec<(String, Rect)> = boxes.into_iter().collect();
                     for (i, (ka, ra)) in box_vec.iter().enumerate() {
                         let over = [
@@ -1602,14 +1599,12 @@ pub fn run_audit(
                     }
                 }
 
-                // 2e. 图例遮挡曲线符号 / 坐标轴 / 后画参考线粗检。
                 if !scene.legends.is_empty() {
                     cov.legend = "estimated".to_owned();
                     for (ls, lbox_svg, l_order) in &scene.legends {
                         let lbox_px = map_rect(*lbox_svg);
                         let lid = format!("{}.Legend", format_layer_prefix(ls));
 
-                        // 图例压已画的数据圆点符号。
                         for (ps, cx, cy, r, p_order) in &scene.circles {
                             if p_order < l_order && ps.split('.').next() == Some(ls.as_str()) {
                                 let nearest_x = cx.clamp(lbox_svg[0], lbox_svg[2]);
@@ -1636,7 +1631,6 @@ pub fn run_audit(
                             }
                         }
 
-                        // 图例压坐标轴边线。
                         for (ascope, x1, y1, x2, y2) in &scene.axis_lines {
                             if ascope.split('.').next() == Some(ls.as_str()) {
                                 let line_box = [x1.min(*x2), y1.min(*y2), x1.max(*x2), y1.max(*y2)];
@@ -1671,7 +1665,6 @@ pub fn run_audit(
                             }
                         }
 
-                        // 后画参考线穿过图例。
                         for (r_idx, (rscope, rbox, r_order)) in scene.ref_lines.iter().enumerate() {
                             if r_order > l_order && rscope == ls {
                                 let inter_x = lbox_svg[2].min(rbox[2]) - lbox_svg[0].max(rbox[0]);
@@ -1715,7 +1708,6 @@ pub fn run_audit(
         }
     }
 
-    // 3. PDF 页面尺寸与 Origin 1.2 小数步进/宋体资源交叉核对。
     if let Some(pb) = pdf_bytes {
         src_list.push("pdf".to_owned());
         let pinfo = inspect_pdf_origin(pb);
@@ -1754,7 +1746,6 @@ pub fn run_audit(
             "page",
         ));
     }
-    // 4. 按严重等级排序（fail > incomplete > review > info），并计算状态与各类计数。
     issues.sort_by(|a, b| {
         level_rank(&a.level)
             .cmp(&level_rank(&b.level))
@@ -1777,7 +1768,6 @@ pub fn run_audit(
         "pass"
     };
 
-    // 5. 严格限制序列化后的 `AuditEnvelope` 字节数 < 3000 B（分页截断 `issues`，保留 `n` 与 `more`）。
     let total_n = issues.len();
     let mut env = AuditEnvelope {
         v: 1,
@@ -1824,7 +1814,6 @@ pub fn run_audit(
         }
     }
 
-    // 如果仅基础摘要已接近上限，优先裁剪 frames 以保证永远 < 3000 B。
     if serde_json::to_vec(&env).map(|v| v.len()).unwrap_or(0) > MAX_AUDIT_JSON_BYTES {
         env.report.frames = None;
     }
@@ -1869,5 +1858,36 @@ fn make_issue(code: &str, level: &str, src: &str, evidence: &str, a: &str) -> Au
         rule: None,
         span: None,
         reason: None,
+    }
+}
+
+#[cfg(test)]
+mod embedded_views {
+    use super::run_audit;
+
+    #[test]
+    fn image_only_svg_needs_native_layer_evidence_and_the_expected_count() {
+        let png = include_bytes!("../benchmarks/png/03-line.png");
+        let image = br#"<svg viewBox="0 0 2400 1701"><image width="2400" height="1701"/></svg>"#;
+        let empty = br#"<svg viewBox="0 0 2400 1701"></svg>"#;
+        let issues = |svg: &[u8], native, expected| {
+            run_audit(png, Some(svg), None, "pre1", 140., Some(expected), native)
+                .unwrap()
+                .report
+                .issues
+                .into_iter()
+                .map(|issue| issue.code)
+                .collect::<Vec<_>>()
+        };
+        let ok = issues(image, Some(1), 1);
+        assert!(ok.iter().any(|code| code == "RASTER_3D"));
+        assert!(!ok.iter().any(|code| code == "LAYER_COUNT_MISMATCH"));
+        for rejected in [
+            issues(image, None, 1),
+            issues(image, Some(1), 2),
+            issues(empty, Some(1), 1),
+        ] {
+            assert!(rejected.iter().any(|code| code == "LAYER_COUNT_MISMATCH"));
+        }
     }
 }

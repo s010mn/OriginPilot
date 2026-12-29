@@ -1,5 +1,3 @@
-//! OriginPro 私有 STA COM 工作进程与超时隔离监督器（超时仅杀私有 worker，绝不杀 Origin64.exe）。
-
 use crate::{types::ModalAlert, watch::DialogWatchdog};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -44,7 +42,6 @@ use windows::{
 
 const LCID: u32 = 0x0400;
 
-/// 父进程与私有 STA worker 之间的请求协议。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum WorkerRequest {
@@ -60,7 +57,6 @@ pub enum WorkerRequest {
     },
 }
 
-/// 私有 STA worker 回传的 JSON 响应。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerResponse {
     pub ok: bool,
@@ -94,7 +90,6 @@ impl WorkerResponse {
     }
 }
 
-/// 监督器返回结果（含并发弹窗看门狗记录）。
 #[derive(Debug)]
 pub struct SupervisedResult {
     pub timed_out: bool,
@@ -103,7 +98,6 @@ pub struct SupervisedResult {
     pub worker_stderr: String,
 }
 
-/// 启动私有 STA 子进程并配合 150 ms 弹窗看门狗监督执行；超时只终止私有子进程。
 pub fn run_supervised(
     req: &WorkerRequest,
     origin_pids: Vec<u32>,
@@ -145,7 +139,6 @@ pub fn run_supervised(
     let modal_alerts = watchdog.stop();
 
     if wait_rc == WAIT_TIMEOUT {
-        // 严格只杀本 CLI 自己的私有 COM worker，绝不碰 Origin64.exe。
         let _ = child.kill();
         let _ = unsafe { WaitForSingleObject(raw_handle, 3000) };
         let _ = child.wait();
@@ -192,7 +185,6 @@ pub fn run_supervised(
     })
 }
 
-/// 私有 STA worker 主入口（仅由 `--internal-com-worker` 内部拉起）。
 pub fn run_worker_main() -> i32 {
     let mut line = String::new();
     let mut reader = BufReader::new(std::io::stdin());
@@ -462,7 +454,19 @@ fn read_number(v: &VARIANT) -> windows::core::Result<f64> {
     f64::try_from(v)
 }
 
-/// 只接受本次包装器回执确认的新实例。已有桌面实例的拒绝回执交给调用方处理。
+pub(crate) fn read_owner(path: &Path) -> Option<serde_json::Value> {
+    use std::io::Read;
+    let file = std::fs::File::open(path.with_extension("owner")).ok()?;
+    let mut bytes = Vec::new();
+    file.take(1025).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 1024 {
+        return None;
+    }
+    let value = serde_json::from_slice(&bytes).ok()?;
+    private_pid(path, &value)?;
+    Some(value)
+}
+
 fn private_pid(path: &Path, receipt: &serde_json::Value) -> Option<u32> {
     let run_id = path.file_stem()?.to_str()?.strip_prefix("_rcpt_")?;
     if run_id.is_empty() || receipt["run_id"] != run_id || receipt["private_instance"] != true {
@@ -476,7 +480,6 @@ fn private_pid(path: &Path, receipt: &serde_json::Value) -> Option<u32> {
 /// 在请求退出前固定进程对象，只申请等待权限，避免退出后按已复用的 PID 查找。
 fn open_for_exit(pid: u32) -> windows::core::Result<OwnedHandle> {
     let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }?;
-    // OpenProcess 成功返回独占的有效句柄，由 OwnedHandle 负责关闭。
     Ok(unsafe { OwnedHandle::from_raw_handle(handle.0) })
 }
 
@@ -581,12 +584,8 @@ fn execute_worker_request(req: &WorkerRequest, deadline: Instant) -> WorkerRespo
         } => {
             let cmd = format!("run -pyf \"{wrapper_path_slash}\";");
             let executed = app.execute(&cmd);
-            // 仅在内置 Python 已确认进程归属时退出，绝不关闭已有桌面工程。
-            let receipt = std::fs::read(receipt_path)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+            let receipt = read_owner(receipt_path);
             if let Some(pid) = receipt.as_ref().and_then(|r| private_pid(receipt_path, r)) {
-                // 即使打开句柄失败，也应对已确认的私有实例请求正常退出。
                 let process = open_for_exit(pid);
                 let exit = lookup(&app.app, w!("Exit"))
                     .and_then(|id| invoke_retry(&app.app, id, DISPATCH_METHOD, None))
@@ -602,7 +601,6 @@ fn execute_worker_request(req: &WorkerRequest, deadline: Instant) -> WorkerRespo
                         format!("Origin could not close the private instance: {exit:?}"),
                     );
                 }
-                // 监督器持锁限制总时长。即使父进程意外退出，worker 也只等待剩余时间。
                 let remaining_ms = deadline
                     .saturating_duration_since(Instant::now())
                     .as_millis() as u32;
@@ -625,15 +623,9 @@ fn execute_worker_request(req: &WorkerRequest, deadline: Instant) -> WorkerRespo
                         );
                     }
                 }
-            } else if matches!(executed, Ok(true))
-                && !receipt.as_ref().is_some_and(|r| r["ok"] == false)
-            {
+            } else if matches!(executed, Ok(true)) && !receipt_path.is_file() {
                 return WorkerResponse::err(
-                    if receipt.is_some() {
-                        "receipt_invalid"
-                    } else {
-                        "receipt_missing"
-                    },
+                    "receipt_missing",
                     None,
                     "Wrapper did not confirm a private Origin process for this run",
                 );
@@ -670,7 +662,6 @@ mod tests {
         let mut receipt = json!({"run_id":"current", "pid":42, "ok":false});
         assert_eq!(private_pid(path, &receipt), None);
         receipt["private_instance"] = json!(true);
-        // 包装器内部报错时也要回收它已经确认的私有实例。
         assert_eq!(private_pid(path, &receipt), Some(42));
         assert_eq!(private_pid(Path::new("_rcpt_stale.json"), &receipt), None);
         for pid in [
@@ -687,8 +678,20 @@ mod tests {
     }
 
     #[test]
+    fn ownership_survives_incomplete_receipt_and_rejects_foreign_or_oversized_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("_rcpt_local.json");
+        let owner = path.with_extension("owner");
+        let data = json!({"run_id":"local","pid":42,"private_instance":true,"phase":"save"});
+        std::fs::write(&owner, data.to_string()).unwrap();
+        assert_eq!(read_owner(&path), Some(data));
+        assert!(read_owner(&dir.path().join("_rcpt_old.json")).is_none());
+        std::fs::write(&owner, vec![0_u8; 1025]).unwrap();
+        assert!(read_owner(&path).is_none());
+    }
+
+    #[test]
     fn wait_observes_child_exit_without_terminating_it() {
-        // 子进程阻塞在输入管道，允许先检查超时，再让它自行退出。
         let mut child = Command::new("cmd.exe")
             .args(["/d", "/q", "/c", "set /p value="])
             .creation_flags(CREATE_NO_WINDOW.0)
