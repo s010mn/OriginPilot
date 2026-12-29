@@ -1,0 +1,69 @@
+{
+  "tables": {
+    "run": "relaxation.csv"
+  },
+  "steps": [
+    {
+      "op": "transform",
+      "name": "clean",
+      "table": "run",
+      "y": "raw",
+      "subtract": "drift"
+    },
+    {
+      "op": "fit",
+      "name": "model",
+      "table": "run",
+      "x": "time",
+      "y": "clean",
+      "model": "ExpDec1",
+      "initial": {
+        "t1": 3
+      },
+      "lower": {
+        "t1": 0
+      }
+    }
+  ],
+  "share_x": true,
+  "layers": [
+    {
+      "title": "Signal",
+      "xlabel": "Time (s)",
+      "ylabel": "Voltage (V)",
+      "plots": [
+        {
+          "kind": "scatter",
+          "table": "run",
+          "x": "time",
+          "y": "clean",
+          "label": "Observed",
+          "size": 4
+        },
+        {
+          "kind": "line",
+          "table": "run",
+          "x": "time",
+          "y": "model_fit",
+          "label": "NLFit"
+        }
+      ]
+    },
+    {
+      "title": "Residuals",
+      "xlabel": "Time (s)",
+      "ylabel": "Residual (V)",
+      "zero": true,
+      "plots": [
+        {
+          "kind": "scatter",
+          "table": "run",
+          "x": "time",
+          "y": "model_residual",
+          "color": "#008579",
+          "size": 4
+        }
+      ]
+    }
+  ]
+}

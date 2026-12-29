@@ -15,8 +15,13 @@ jobs:
       - run: cargo +1.95.0 clippy --locked --all-targets -- -D warnings
       - run: python tests/compatibility.py
       - run: python tests/intervals.py
+      - run: python tests/peaks.py
+      - run: python tests/samples.py
       - run: python benchmarks/check_calibration.py --help
       - run: cargo +1.95.0 test --locked
       - run: cargo +1.95.0 build --release --locked
+      - run: .\target\release\origin2027.exe compose examples/compose.json --dry-run
+      - run: .\target\release\origin2027.exe compose examples/surface.json --dry-run
+      - run: .\target\release\origin2027.exe compose examples/peaks.json --dry-run
       - run: .\target\release\origin2027.exe plot examples/demo.csv --dry-run
       - run: .\target\release\origin2027.exe calibrate examples/calibration.csv --x concentration --y A B --yerr A_sd B_sd --dry-run

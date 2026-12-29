@@ -1,15 +1,35 @@
 ---
 name: originpilot
-description: 在 Windows 上用 OriginPilot 和实机 OriginPro（目标 2020 及以上）把单份或多份 CSV 绘成可编辑的 OPJU，导出 PNG、PDF、SVG，绘制标定与残差双面板、核对误差棒、修改已有 OPJU 的轴或颜色、运行可信 originpro 脚本，或检查已有 Origin 工程及图片。用户提到 Origin 绘图、origin2027.exe、OPJU 或 Origin 导出时使用。
+description: 在 Windows 上用 OriginPilot 和实机 OriginPro（目标 2020 及以上）把单份或多份 CSV 绘成可编辑的 OPJU，导出 PNG、PDF、SVG，做非线性 NLFit、峰测量、三维曲面、多层排版和标定残差图、核对误差棒、修改已有 OPJU 的轴或颜色、运行可信 originpro 脚本，或检查已有 Origin 工程及图片。用户提到 Origin 绘图、origin2027.exe、OPJU 或 Origin 导出时使用。
 ---
 
 # OriginPilot
 
-双面板线性标定用 `calibrate`，修改现有图用 `revise`，一张普通图用 `plot`，多张独立图用 `batch`，只查 PNG 用离线 `scan`。只在自定义图层、标注或布局时用 `run-py`。绘图会新建独立后台实例。无需先打开桌面 Origin，也无需点击界面。不要调用其他桌面驱动、清空现有工程或结束用户的 Origin 进程。
+双面板线性标定用 `calibrate`，修改现有图用 `revise`，一张普通图用 `plot`，多张独立图用 `batch`，只查 PNG 用离线 `scan`。组合分析和排版用 `compose`，需要扩展时用 `run-py`。绘图会新建独立后台实例。无需先打开桌面 Origin，也无需点击界面。不要调用其他桌面驱动、清空现有工程或结束用户的 Origin 进程。
 
 ## 先找到命令
 
-在解压目录使用 `$exe = (Resolve-Path .\origin2027.exe).Path`。已安装时用 `$exe = (Get-Command origin2027.exe).Source`。源码构建产物在 `target\release\origin2027.exe`。用 `& $exe --version` 检查版本，要求 0.4.0 或更新。环境未知或上次连接失败时运行 `& $exe doctor`。仅做离线检查可跳过。检查 `result.origin_version` 和 `result.engine`。2027 是实机验证版本。2020/2020b 自动选 `pyorigin`，自 2021 优先选 `originpro`。旧版报告 `unverified` 时先用随附样例在新目录验收，报告实际版本和通过范围。不要改 COM 注册，不要把命令名称当成 Origin 版本。
+在解压目录使用 `$exe = (Resolve-Path .\origin2027.exe).Path`。已安装时用 `$exe = (Get-Command origin2027.exe).Source`。源码构建产物在 `target\release\origin2027.exe`。用 `& $exe --version` 检查版本，要求 0.5.0 或更新。环境未知或上次连接失败时运行 `& $exe doctor`。仅做离线检查可跳过。检查 `result.origin_version` 和 `result.engine`。2027 是实机验证版本。2020/2020b 自动选 `pyorigin`，自 2021 优先选 `originpro`。旧版报告 `unverified` 时先用随附样例在新目录验收，报告实际版本和通过范围。不要改 COM 注册，不要把命令名称当成 Origin 版本。
+
+## 用 compose 组合科研任务
+
+有非线性拟合、峰、三维图、自定义多图层或多表联绘时，先读安装包 `docs/COMPOSE.md`（独立安装技能时也可读同目录下的 `references/COMPOSE.md`），参考 `examples/compose.json`、`peaks.json`、`surface.json`。发行包内的技能也自带 `examples` 文件夹。在新的工作目录写 UTF-8 JSON。仅用 `originpro` 接口，当前实测 2027。
+
+```powershell
+$job = @('compose','.\plan.json','--expect-layers','2','--out-dir','.\out','--base-name','run','--timeout','440')
+$plan = & $exe @job --dry-run | ConvertFrom-Json
+if ($LASTEXITCODE -or !$plan.ok) { $plan | ConvertTo-Json -Depth 10; return }
+$r = & $exe @job | ConvertFrom-Json
+if ($LASTEXITCODE -or !$r.ok) { $r | ConvertTo-Json -Depth 12; return }
+$r.result.verification | ConvertTo-Json -Depth 12
+& $exe inspect .\out\run.opju --rows 3
+```
+
+- 清单用 `{"tables":{"run":"input.csv"},"steps":[],"layers":[{"plots":[{"table":"run","kind":"line","x":"x","y":"y"}]}]}` 起步。表头按原文引，路径相对清单。表和步骤 ID 用短英文。多层按 `columns` 自动排版，或为每层指定 `rect:[左,上,宽,高]`（页百分比）。`share_x:true` 或逐层 `x_group` 统一初始范围。每层填 `title,xlabel,ylabel,xlim,ylim` 等需要的项。图元可用 `label,color,size,annotate`（标注列），残差层用 `zero:true`。把 `--expect-layers` 改成实际层数。
+- `{"op":"fit","name":"m","table":"run","x":"x","y":"y","model":"ExpDec1","initial":{"t1":3},"lower":{"t1":0}}` 用 Origin NLFit 拟合已安装的单自变量显式模型，按模型改名、初值、上下界、固定参数。引用 `run` 里 `m_fit`、`m_residual`。看 `verification.steps.m.parameters` 和 RMSE，独立核验。需要扣背景或移动平均时先接 `transform`。
+- `{"op":"peaks","name":"pk","table":"run","x":"x","y":"y","baseline":"endpoints","edge_points":3,"min_height":1}` 生成 `pk_corrected` 等原表列及 `pk` 表的 `x,y,height,area,fwhm,left,right`。基线还可选列名、`zero`、`linear`。`windows` 为区间数组，`min_distance` 按 X 单位。报告实际基线、平滑、面积积分区间和半高宽口径。这是内置 Python 数值测量，未调用 Peak Analyzer。
+- `surface`、`scatter3d`、`contour` 单独成图，在图元填 `z`，三维层填 `zlabel`。曲面与等高线要求完整均匀网格，重开后检查 `verification.matrix` 的行列及 XY 映射，`verification.xyz` 是观测极值。不要擅自对散乱点插值。三维导出可能含位图，核对 `audit.report.counts` 和实际图片。查看正面轴、色标、图例、刻度是否完整。
+- `inspect --rows N` 的 `result.samples` 可抽查每张表与矩阵前 N 行，含敏感值，仅本机使用。先核对数据列、单位、派生列和实际图层，再逐张看 PNG。需要清单未支持的模型、算法或多个图页联动时可用可信 `run-py`，不要假设内置 Python 已装 numpy 或 scipy。
 
 ## 画标定曲线、误差棒和残差
 
@@ -92,7 +112,7 @@ $r | ConvertTo-Json -Depth 12
 
 ## 出错时
 
-看 `error`、`detail`、`hint` 和 `origin_python_traceback`。列错误按表头修正，数值错误按 `detail.line` 和 `column` 定位，表头记为第 1 条记录，带引号的多行字段按一条记录计。遇到 `output_exists` 换一个新名称，保留已有结果。`lock_timeout` 可等待后增加 `--lock-timeout` 重试一次。`timeout` 可能有作业仍在运行，先检查输出和进程，不自动重复提交。原样失败两次时停止重试，报告证据。不要用 `--allow-partial` 掩盖缺文件。
+看 `error`、`detail`、`hint` 和 `origin_python_traceback`。列错误按表头修正，数值错误按 `detail.line` 和 `column` 定位，表头记为第 1 条记录，带引号的多行字段按一条记录计。遇到 `output_exists` 换一个新名称，保留已有结果。`lock_timeout` 可等待后增加 `--lock-timeout` 重试一次。出现 `com_error` 或 `timeout` 先记录 `detail.message` 里的私有 PID 与最近阶段（若有）。可能有作业仍在运行，先检查输出和进程，不自动重复提交。原样失败两次时停止重试，报告证据。不要用 `--allow-partial` 掩盖缺文件。
 
 ## 自定义绘图
 

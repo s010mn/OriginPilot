@@ -1,0 +1,21 @@
+{
+  "tables": {
+    "map": "field.csv"
+  },
+  "layers": [
+    {
+      "xlabel": "Position (mm)",
+      "ylabel": "Height (mm)",
+      "zlabel": "Signal (V)",
+      "plots": [
+        {
+          "kind": "surface",
+          "table": "map",
+          "x": "X",
+          "y": "Y",
+          "z": "Z"
+        }
+      ]
+    }
+  ]
+}
