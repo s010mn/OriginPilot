@@ -74,6 +74,19 @@ def draw_plot(spec, columns, keep):
         for i, curve in enumerate(curves):
             pub.column(layer, curve, index=i, total=n)
     layer.rescale()
+    if pub_mode:
+        if errors:
+            y_min = min(y - err for i in range(1, n+1) for y, err in zip(columns[i], columns[n+i]))
+            y_max = max(y + err for i in range(1, n+1) for y, err in zip(columns[i], columns[n+i]))
+        else:
+            y_min = min(min(values) for values in columns[1:])
+            y_max = max(max(values) for values in columns[1:])
+        pub.clamp_zero(
+            layer,
+            x=None if kind == "column" else (min(columns[0]), max(columns[0])),
+            y=(y_min, y_max),
+            column=(kind == "column"),
+        )
     # 右上角的图例需要独立的纵向空间，尤其是末点接近最大值时。
     low, high, step = layer.ylim
     gap = min(0.4, 0.055 + 0.05 * n)
@@ -111,7 +124,7 @@ def draw_plot(spec, columns, keep):
             lines.append("\\l({0}) %({0},@L)".format(slot))
         legend.text = "\n".join(lines)
         if pub_mode:
-            pub.legend(layer, small=False)
+            pub.legend(layer, small=False, pos="tr")
 
     pub.record_style(requested, applied, fallback)
 

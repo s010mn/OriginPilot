@@ -72,7 +72,7 @@ $job = @('plot', '.\examples\demo.csv', '--x', 'time', '--y', 'reference', 'resp
 ```
 
 - `--dry-run` 只检查数据和参数，返回列名、行数、图型、版式与轴标题。不会启动 Origin，也不会检查磁盘重名。
-- `--kind` 支持 `line`、`line-symbol`、`scatter`、`column`。`--style` 默认 `publication`（闭合四框内刻度、克制学术色板、无框透明图例、常规 Times New Roman 与中文宋体混排，柱图带 `0.60 pt` 细黑边）；需要 0.5.0 原有 Arial 外观时传 `--style classic`。`--width-mm` 是检查印刷字号时的目标宽度。内置绘图导出宽 2400 像素的 PNG。
+- `--kind` 支持 `line`、`line-symbol`、`scatter`、`column`。`--style` 默认 `publication`（闭合四框内刻度、非负自动轴从 0 起步、克制学术色板、严格框内透明无框图例并经 `verification.legends_inside` 核验、常规 Times New Roman 与中文宋体混排，柱图带 `0.60 pt` 细黑边）；需要 0.5.0 原有 Arial 外观时传 `--style classic`。`--width-mm` 是检查印刷字号时的目标宽度。内置绘图导出宽 2400 像素的 PNG。
 - `PyOrigin` 后端在省略 `--style` 时自动回退到 `classic` 并在回执 `verification.style_fallback` 注明；显式指定 `--style publication` 时返回 `unsupported_style`。透明无框图例因缺少白底矩形边界，审计会按预期标记 `LEGEND_UNCHECKED` / `review`，请打开 PNG 复核。
 - 首次和后续调用都加 `--reuse` 才能复用。在可信目录保留同名 `.originpilot.json` 和四份文件。命中时校验绘图请求、版本、检查参数和四个 SHA-256，返回原 `run_id` 和 `result.replayed=true`。这次没有重新绘图或重开 OPJU。换机、升级 Origin 或修改模板后如需新图，请换名重画。回执无签名。
 - 已有文件不覆盖。生成在独立临时目录中进行，核验后逐文件移入目标目录。若发布中途遇到同名文件，`artifacts` 仅列已发布的部分。图检失败时保留已生成文件供排查。

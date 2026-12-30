@@ -9,9 +9,9 @@ description: 在 Windows 上用 OriginPilot 和实机 OriginPro（目标 2020 �
 
 ## 先找到命令
 
-在解压目录使用 `$exe = (Resolve-Path .\origin2027.exe).Path`。已安装时用 `$exe = (Get-Command origin2027.exe).Source`。源码构建产物在 `target\release\origin2027.exe`。用 `& $exe --version` 检查版本，要求 0.6.0 或更新。环境未知或上次连接失败时运行 `& $exe doctor`。仅做离线检查可跳过。检查 `result.origin_version` 和 `result.engine`。2027 是实机验证版本。2020/2020b 自动选 `pyorigin`，自 2021 优先选 `originpro`。旧版报告 `unverified` 时先用随附样例在新目录验收，报告实际版本和通过范围。不要改 COM 注册，不要把命令名称当成 Origin 版本。
+在解压目录使用 `$exe = (Resolve-Path .\origin2027.exe).Path`。已安装时用 `$exe = (Get-Command origin2027.exe).Source`。源码构建产物在 `target\release\origin2027.exe`。用 `& $exe --version` 检查版本，要求 0.6.1 或更新。环境未知或上次连接失败时运行 `& $exe doctor`。仅做离线检查可跳过。检查 `result.origin_version` 和 `result.engine`。2027 是实机验证版本。2020/2020b 自动选 `pyorigin`，自 2021 优先选 `originpro`。旧版报告 `unverified` 时先用随附样例在新目录验收，报告实际版本和通过范围。不要改 COM 注册，不要把命令名称当成 Origin 版本。
 
-二维绘图命令（`plot`、`batch`、`calibrate`、二维 `compose`）自 0.6.0 起默认采用 `publication` 学术版式（闭合四框内刻度、无网格、透明无框图例、Times New Roman 常规刻度与中英文混排 `\f:SimSun(...)`、克制双主色与细黑边柱图）；需回退 0.5.0 原观感时显式传 `--style classic`。三维曲面、等高线与三维散点默认沿用 `classic`。
+二维绘图命令（`plot`、`batch`、`calibrate`、二维 `compose`）自 0.6.0 起默认采用 `publication` 学术版式（闭合四框内刻度、无网格、透明无框内置图例、Times New Roman 常规刻度与中英文混排 `\f:SimSun(...)`、克制双主色与细黑边柱图）；0.6.1 起在 `publication` 版式下自动将非负自动轴下界吸附到 `0`（避免悬空负边距，不挤压如 `49.4–50.0` 这类远离零点的量程）、将内置图例约束在坐标框内并输出 `verification.legends_inside` 核验结果；需回退 0.5.0 原观感时显式传 `--style classic`。三维曲面、等高线与三维散点默认沿用 `classic`。
 
 ## 用 compose 组合科研任务
 
@@ -118,4 +118,4 @@ $r | ConvertTo-Json -Depth 12
 
 ## 自定义绘图
 
-随附脚本要求 `originpro` 后端。不要在旧版中假定该包存在。只运行可信脚本。使用 Origin 内置 Python 的 `import originpro as op` 建工作表和图页，可直接调用宿主注入的同源 `pub` 助手（`pub.colors`、`pub.bar_fills`、`pub.text(s)`、`pub.axes(layer)`、`pub.legend(layer)`、`pub.column(layer, curve, index, total)`），最后调用宿主提供的 `export_graph(gp)`。无需另写四个导出命令。运行 `& $exe run-py --script-file .\examples\curve.py --out-dir .\out --base-name custom --expect-layers 1`。查用法可执行 `& $exe doc --topic layers --plain`，另有 plots、symbols、text、objects、export、project。脚本中用 `ORIGIN2027_DEST_DIR` 查找已有文件，`ORIGIN2027_OUT_DIR` 是本次专用临时目录。只发布四种同名文件。自定义脚本的 `verified_rows` 通常为空，须另核源数据。脚本检查不能隔离恶意代码。
+随附脚本要求 `originpro` 后端。不要在旧版中假定该包存在。只运行可信脚本。使用 Origin 内置 Python 的 `import originpro as op` 建工作表和图页，可直接调用宿主注入的同源 `pub` 助手（`pub.colors`、`pub.bar_fills`、`pub.text(s)`、`pub.axes(layer)`、`pub.clamp_zero(layer, x=..., y=...)`、`pub.vline(layer, x)`、`pub.hline(layer, y)`、`pub.legend(layer, small=..., pos="tr"|"tl"|"br"|"bl"|(rx,ry))`、`pub.column(layer, curve, index, total)`），其中 `pub.vline` / `pub.hline` 在轴范围定型后绘制贯通全框边框的参考辅助线，`pub.legend(..., pos=...)` 将图例严格夹在坐标框内部，最后调用宿主提供的 `export_graph(gp)`（自动在回执 `result.verification.legends_inside` 核验所有二维图层图例均位于框内）。无需另写四个导出命令。运行 `& $exe run-py --script-file .\examples\curve.py --out-dir .\out --base-name custom --expect-layers 1`。查用法可执行 `& $exe doc --topic layers --plain`，另有 plots、symbols、text、objects、export、project。脚本中用 `ORIGIN2027_DEST_DIR` 查找已有文件，`ORIGIN2027_OUT_DIR` 是本次专用临时目录。只发布四种同名文件。自定义脚本的 `verified_rows` 通常为空，须另核源数据。脚本检查不能隔离恶意代码。

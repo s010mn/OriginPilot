@@ -110,6 +110,28 @@ def _draw_series(layer,config,tables,pub_mode=False):
         ref.color = pub.zero_color if pub_mode else "#718194"
         ref.set_cmd("-d 2")
     layer.rescale()
+    if pub_mode:
+        has_col = any(p["kind"] == "column" for p in config["plots"])
+        all_col = all(p["kind"] == "column" for p in config["plots"])
+        xs, ys = [], []
+        for p in config["plots"]:
+            cols = tables.data[p["table"]]
+            xs.extend(cols[p["x"]])
+            yvals = cols[p["y"]]
+            if p["yerr"] is not None:
+                evals = cols[p["yerr"]]
+                ys.extend(yv - ev for yv, ev in zip(yvals, evals))
+                ys.extend(yv + ev for yv, ev in zip(yvals, evals))
+            else:
+                ys.extend(yvals)
+        if config["zero"]:
+            ys.append(0.0)
+        pub.clamp_zero(
+            layer,
+            x=(min(xs), max(xs)) if (xs and not has_col and config["xlim"] is None) else None,
+            y=(min(ys), max(ys)) if (ys and config["ylim"] is None) else None,
+            column=all_col,
+        )
     if config["legend"] is None:
         want_legend = len(signals) > 1 or any(p["label"] for p in config["plots"])
     else:
@@ -170,7 +192,7 @@ def _decorate(layer,config,axes,shared,small,pub_mode=False):
     show_x = config.get("show_x_labels") is not False
     if pub_mode:
         pub.axes(layer, small=small, show_x_labels=show_x)
-        pub.legend(layer, small=small)
+        pub.legend(layer, small=small, pos="tr" if axes == "xy" else None)
         for axis in axes:
             raw_t, ren_t = titles[axis]
             if raw_t:
@@ -189,7 +211,7 @@ def _decorate(layer,config,axes,shared,small,pub_mode=False):
         if axes == "xy" and not show_x:
             layer.lt_exec("layer.x.showlabel=0; layer.x.showLabels=0;")
     leg = layer.label("Legend")
-    if leg is not None and axes == "xy":
+    if leg is not None and axes == "xy" and not pub_mode:
         x0, x1, _ = layer.xlim
         y0, y1, _ = layer.ylim
         leg.set_int("attach", 0)

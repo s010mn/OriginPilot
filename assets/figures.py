@@ -117,16 +117,198 @@ def _pub_style_axes(layer, small=False, show_x_labels=True):
             )
 
 
-def _pub_style_legend(layer, small=False):
+def _pub_clamp_zero_bounds(lo, hi, data_min, data_max=None, force_zero=False):
+    if data_min is None or not math.isfinite(data_min) or data_min < 0.0:
+        return None
+    if not math.isfinite(lo) or not math.isfinite(hi) or hi <= lo:
+        return None
+    if force_zero and lo != 0.0:
+        return 0.0
+    if lo < 0.0:
+        return 0.0
+    if (
+        data_max is not None
+        and math.isfinite(data_max)
+        and data_max > data_min
+        and lo > 0.0
+        and data_min <= 0.15 * (data_max - data_min)
+    ):
+        return 0.0
+    return None
+
+
+def _pub_min_max(spec):
+    if spec is None or spec is False:
+        return None, None
+    if spec is True:
+        return 0.0, None
+    vals = [float(v) for v in spec if v is not None and math.isfinite(float(v))]
+    if not vals:
+        return None, None
+    return min(vals), max(vals)
+
+
+def _pub_clamp_zero(layer, x=None, y=None, column=False):
+    changed = {}
+    if not column:
+        xmin, xmax = _pub_min_max(x)
+        if xmin is not None:
+            lo, hi, _ = layer.xlim
+            target = _pub_clamp_zero_bounds(lo, hi, xmin, xmax, force_zero=False)
+            if target is not None:
+                layer.set_xlim(begin=target)
+                changed["x"] = target
+    ymin, ymax = _pub_min_max(y)
+    if ymin is not None:
+        lo, hi, _ = layer.ylim
+        target = _pub_clamp_zero_bounds(lo, hi, ymin, ymax, force_zero=bool(column))
+        if target is not None:
+            layer.set_ylim(begin=target)
+            changed["y"] = target
+    return changed
+
+
+def _pub_ref_line(layer, orient, value, color=None, width=0.65, dashed=True):
+    v = float(value)
+    if not math.isfinite(v):
+        raise ValueError("Reference line position must be finite")
+    if orient == "v":
+        lo, hi, _ = layer.ylim
+        if not (math.isfinite(lo) and math.isfinite(hi) and lo != hi):
+            raise RuntimeError("Layer Y limits are invalid for vline")
+        line = layer.add_line(v, float(lo), v, float(hi))
+    elif orient == "h":
+        lo, hi, _ = layer.xlim
+        if not (math.isfinite(lo) and math.isfinite(hi) and lo != hi):
+            raise RuntimeError("Layer X limits are invalid for hline")
+        line = layer.add_line(float(lo), v, float(hi), v)
+    else:
+        raise ValueError("Unknown reference line orientation: " + str(orient))
+    if line is None:
+        raise RuntimeError("Origin could not add reference line")
+    line.color = color or _PUB_ZERO_COLOR
+    line.width = float(width)
+    if dashed:
+        line.type = 2
+    return line
+
+
+def _pub_place_legend_inside(layer, leg, pos):
+    x0, x1, _ = layer.xlim
+    y0, y1, _ = layer.ylim
+    xmin, xmax = (x0, x1) if x0 <= x1 else (x1, x0)
+    ymin, ymax = (y0, y1) if y0 <= y1 else (y1, y0)
+    sx = xmax - xmin
+    sy = ymax - ymin
+    if not (math.isfinite(sx) and math.isfinite(sy) and sx > 0.0 and sy > 0.0):
+        return
+    if isinstance(pos, str):
+        presets = {"tr": (0.97, 0.97), "tl": (0.03, 0.97), "br": (0.97, 0.03), "bl": (0.03, 0.03)}
+        if pos not in presets:
+            raise ValueError("Legend pos must be tr, tl, br, bl, or (rx, ry)")
+        rx, ry = presets[pos]
+        snap_corner = pos
+    else:
+        rx, ry = float(pos[0]), float(pos[1])
+        if not (0.0 < rx < 1.0 and 0.0 < ry < 1.0):
+            raise ValueError("Legend pos fractions must lie strictly inside (0, 1)")
+        snap_corner = None
+    leg.set_int("attach", 0)
+    lx = float(leg.get_float("x"))
+    ly = float(leg.get_float("y"))
+    lx1 = float(leg.get_float("x1"))
+    ly1 = float(leg.get_float("y1"))
+    hw = abs(lx1 - lx) if (math.isfinite(lx) and math.isfinite(lx1) and abs(lx1 - lx) < sx) else 0.0
+    hh = abs(ly1 - ly) if (math.isfinite(ly) and math.isfinite(ly1) and abs(ly1 - ly) < sy) else 0.0
+    pad_x = 0.03 * sx
+    pad_y = 0.03 * sy
+    cx_lo = min(xmin + pad_x + hw, xmin + 0.5 * sx)
+    cx_hi = max(xmax - pad_x - hw, xmin + 0.5 * sx)
+    cy_lo = min(ymin + pad_y + hh, ymin + 0.5 * sy)
+    cy_hi = max(ymax - pad_y - hh, ymin + 0.5 * sy)
+    if snap_corner == "tr":
+        tx, ty = cx_hi, cy_hi
+    elif snap_corner == "tl":
+        tx, ty = cx_lo, cy_hi
+    elif snap_corner == "br":
+        tx, ty = cx_hi, cy_lo
+    elif snap_corner == "bl":
+        tx, ty = cx_lo, cy_lo
+    else:
+        tx = min(max(xmin + rx * sx, cx_lo), cx_hi)
+        ty = min(max(ymin + ry * sy, cy_lo), cy_hi)
+    leg.set_float("x", tx)
+    leg.set_float("y", ty)
+
+
+def _legend_inside_layer(layer, leg):
+    x0, x1, _ = layer.xlim
+    y0, y1, _ = layer.ylim
+    xmin, xmax = (x0, x1) if x0 <= x1 else (x1, x0)
+    ymin, ymax = (y0, y1) if y0 <= y1 else (y1, y0)
+    sx = xmax - xmin
+    sy = ymax - ymin
+    if not (math.isfinite(sx) and math.isfinite(sy) and sx > 0.0 and sy > 0.0):
+        return True
+    lx = float(leg.get_float("x"))
+    ly = float(leg.get_float("y"))
+    lx1 = float(leg.get_float("x1"))
+    ly1 = float(leg.get_float("y1"))
+    if not (math.isfinite(lx) and math.isfinite(ly)):
+        return True
+    hw = abs(lx1 - lx) if (math.isfinite(lx1) and abs(lx1 - lx) < sx) else 0.0
+    hh = abs(ly1 - ly) if (math.isfinite(ly1) and abs(ly1 - ly) < sy) else 0.0
+    tol_x = 0.005 * sx
+    tol_y = 0.005 * sy
+    return (
+        lx - hw >= xmin - tol_x
+        and lx + hw <= xmax + tol_x
+        and ly - hh >= ymin - tol_y
+        and ly + hh <= ymax + tol_y
+    )
+
+
+def _check_legends_inside(graph):
+    checked = 0
+    outside = []
+    for i, layer in enumerate(graph):
+        if layer.label("zb") is not None:
+            continue
+        leg = layer.label("Legend")
+        if leg is None:
+            leg = layer.label("legend")
+        if leg is None:
+            continue
+        txt = getattr(leg, "text", "")
+        if isinstance(txt, str) and not txt.strip():
+            continue
+        checked += 1
+        if not _legend_inside_layer(layer, leg):
+            outside.append(i + 1)
+    if checked == 0:
+        return None
+    info = {"legends_inside": len(outside) == 0, "legends_checked": checked}
+    if outside:
+        info["legends_outside"] = outside
+    return info
+
+
+def _pub_style_legend(layer, small=False, pos=None):
     leg = layer.label("Legend")
+    if leg is None:
+        leg = layer.label("legend")
     if leg is not None:
         leg_pt = 12 if small else 14
+        if hasattr(layer, "activate"):
+            layer.activate()
         if hasattr(leg, "set_int"):
             leg.set_int("background", 0)
         layer.lt_exec(
             'legend.background=0; legend.font=font("Times New Roman");'
             "legend.bold=0; legend.fsize={0};".format(leg_pt)
         )
+        if pos is not None:
+            _pub_place_legend_inside(layer, leg, pos)
 
 
 def _pub_style_column(layer, curve, index=0, total=2, color=None):
@@ -161,8 +343,20 @@ class _PubHelper(object):
     def axes(self, layer, small=False, show_x_labels=True):
         _pub_style_axes(layer, small=small, show_x_labels=show_x_labels)
 
-    def legend(self, layer, small=False):
-        _pub_style_legend(layer, small=small)
+    def clamp_zero(self, layer, x=None, y=None, column=False):
+        return _pub_clamp_zero(layer, x=x, y=y, column=column)
+
+    def vline(self, layer, x, color=None, width=0.65, dashed=True):
+        return _pub_ref_line(layer, "v", x, color=color, width=width, dashed=dashed)
+
+    def hline(self, layer, y, color=None, width=0.65, dashed=True):
+        return _pub_ref_line(layer, "h", y, color=color, width=width, dashed=dashed)
+
+    def legend(self, layer, small=False, pos=None):
+        _pub_style_legend(layer, small=small, pos=pos)
+
+    def check_legends(self, graph):
+        return _check_legends_inside(graph)
 
     def column(self, layer, curve, index=0, total=2, color=None):
         _pub_style_column(layer, curve, index=index, total=total, color=color)

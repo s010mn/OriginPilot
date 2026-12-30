@@ -158,7 +158,10 @@ def draw_calibration(spec, columns):
     for layer in (top, bottom):
         layer.rescale()
         layer.set_xlim(*xlim)
-    top.set_ylim(*_limits(ylow, yhigh, 8, 0.115*n))
+    top_ylim = _limits(ylow, yhigh, 8, 0.115*n)
+    if pub_mode and ylow >= 0.0 and top_ylim[0] < 0.0:
+        top_ylim = (0.0, top_ylim[1], top_ylim[2])
+    top.set_ylim(*top_ylim)
     rmax = max(abs(x) for col in columns[resid:resid+n] for x in col)
     bottom.set_ylim(*_limits(-rmax, rmax, 4))
     for layer in (top, bottom):
@@ -199,7 +202,7 @@ def draw_calibration(spec, columns):
         leg_lines.append("\\l({0}) %({0},@L)".format(s["signal_plot"]))
     legend.text = "\n".join(leg_lines)
     if pub_mode:
-        pub.legend(top, small=True)
+        pub.legend(top, small=True, pos="tl")
     else:
         top.lt_exec("legend.font=font(Arial);")
     expected = graph_info(graph)
