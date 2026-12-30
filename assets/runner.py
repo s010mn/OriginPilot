@@ -179,6 +179,13 @@ def _render(job, rec, reset):
         expected, expected_display = columns, display
         checkpoint("save")
         gp.activate()
+        if rec.get("engine") == "originpro":
+            try:
+                leg_check = _check_legends_inside(gp)
+                if leg_check is not None:
+                    rec.setdefault("verification", {}).update(leg_check)
+            except Exception:
+                pass
         stem = Path(out_dir) / base_name
         if not op.save(str(stem) + ".opju"):
             raise RuntimeError("op.save failed")

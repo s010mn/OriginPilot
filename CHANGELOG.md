@@ -1,5 +1,11 @@
 # 更新记录
 
+## 0.6.1
+
+- 默认 `publication` 版式在 `plot`、`batch` 与二维 `compose` 未显式指定范围时自动将非负物理量坐标轴吸附至 `0` 起步（消除 Origin 自动缩放留下的负边距悬空，且不压扁如 `49.4–50.0` 等远离零点的量程）；非负柱状图纵轴强制贴零。`calibrate` 在 `publication` 模式下同样防止非负纵轴下界出现负值并将图例稳妥置入左上框内空白处。
+- `run-py` 注入的 `pub` 助手新增 `pub.clamp_zero(layer, x=..., y=..., column=...)`、`pub.vline(layer, x, ...)` 与 `pub.hline(layer, y, ...)`，确保阈值和特征参考虚线严格贯通上下或左右全框边框线，杜绝半空截断。
+- 强化“图例一律置入图框内部”约束：`pub.legend(layer, small=..., pos=...)` 支持 `"tr"` / `"tl"` / `"br"` / `"bl"` 或 `(rx, ry)` 比例定位并按图例实测半宽半高严格夹紧在坐标框内；`export_graph` 在 `originpro` 后端自动核验全部二维图层图例边界，并在回执 `result.verification.legends_inside`（及越界层列表 `legends_outside`）中显式报告。
+
 ## 0.6.0
 
 - 将二维论文默认版式 `publication` 设为 `plot`、`batch`、`calibrate` 与二维 `compose` 的默认外观，并保留 `--style classic`（以及清单中的 `"style":"classic"`）回退 0.5.0 原有 Arial 与色板。

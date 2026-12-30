@@ -142,6 +142,122 @@ class EngineTests(unittest.TestCase):
             helper.unsupported_style("needs originpro")
         self.assertEqual(rec["error_code"], "unsupported_style")
 
+    def test_pub_clamp_zero_bounds_and_helper(self):
+        clamp = SCOPE["_pub_clamp_zero_bounds"]
+        self.assertEqual(clamp(-0.2, 5.2, 0.0, 5.0), 0.0)
+        self.assertEqual(clamp(-0.04, 1.1, 0.1, 0.99), 0.0)
+        self.assertEqual(clamp(0.1, 5.0, 0.15, 5.0), 0.0)
+        self.assertIsNone(clamp(49.35, 50.05, 49.4, 50.0))
+        self.assertIsNone(clamp(135.0, 825.0, 150.0, 810.0))
+        self.assertIsNone(clamp(-46.0, 46.0, -35.0, 35.0))
+        self.assertEqual(clamp(2.0, 10.0, 3.0, 9.0, force_zero=True), 0.0)
+
+        class FakeLayer:
+            def __init__(self, xlim, ylim):
+                self.xlim = xlim
+                self.ylim = ylim
+            def set_xlim(self, begin=None, end=None):
+                if begin is not None:
+                    self.xlim = (begin, self.xlim[1], self.xlim[2])
+            def set_ylim(self, begin=None, end=None):
+                if begin is not None:
+                    self.ylim = (begin, self.ylim[1], self.ylim[2])
+
+        layer = FakeLayer((-0.5, 5.5, 1.0), (-0.05, 1.1, 0.2))
+        helper = SCOPE["_PubHelper"](None, {})
+        changed = helper.clamp_zero(layer, x=(0.15, 5.0), y=(0.0, 0.98))
+        self.assertEqual(changed, {"x": 0.0, "y": 0.0})
+        self.assertEqual(layer.xlim[0], 0.0)
+        self.assertEqual(layer.ylim[0], 0.0)
+
+        col_layer = FakeLayer((-0.5, 4.5, 1.0), (0.02, 0.25, 0.05))
+        changed_col = helper.clamp_zero(col_layer, x=(0.0, 4.0), y=(0.03, 0.22), column=True)
+        self.assertEqual(changed_col, {"y": 0.0})
+        self.assertEqual(col_layer.xlim[0], -0.5)
+        self.assertEqual(col_layer.ylim[0], 0.0)
+
+    def test_pub_ref_lines_span_full_frame(self):
+        added = []
+        class FakeLine:
+            def __init__(self, coords):
+                self.coords = coords
+                self.color = None
+                self.width = None
+                self.type = None
+        class FakeLayer:
+            xlim = (0.0, 5.25, 1.0)
+            ylim = (0.0, 1.08, 0.2)
+            def add_line(self, x1, y1, x2, y2):
+                obj = FakeLine((x1, y1, x2, y2))
+                added.append(obj)
+                return obj
+
+        helper = SCOPE["_PubHelper"](None, {})
+        vl = helper.vline(FakeLayer(), 0.507, color="#A72061")
+        hl = helper.hline(FakeLayer(), 0.5, dashed=False, width=0.8)
+        self.assertEqual(vl.coords, (0.507, 0.0, 0.507, 1.08))
+        self.assertEqual(vl.color, "#A72061")
+        self.assertEqual(vl.type, 2)
+        self.assertEqual(hl.coords, (0.0, 0.5, 5.25, 0.5))
+        self.assertEqual(hl.color, "#767676")
+        self.assertIsNone(hl.type)
+        self.assertEqual(hl.width, 0.8)
+
+    def test_pub_legend_inside_clamping_and_detection(self):
+        class FakeLegend:
+            def __init__(self, x, y, hw, hh, text="\\l(1) A"):
+                self.vals = {"x": x, "y": y, "x1": x + hw, "y1": y + hh}
+                self.ints = {}
+                self.text = text
+                self._hw = hw
+                self._hh = hh
+            def get_float(self, k):
+                return self.vals[k]
+            def set_float(self, k, v):
+                self.vals[k] = v
+                if k == "x":
+                    self.vals["x1"] = v + self._hw
+                elif k == "y":
+                    self.vals["y1"] = v + self._hh
+            def set_int(self, k, v):
+                self.ints[k] = v
+
+        class FakeLayer:
+            def __init__(self, xlim, ylim, leg):
+                self.xlim = xlim
+                self.ylim = ylim
+                self._leg = leg
+            def label(self, name):
+                if name in ("Legend", "legend"):
+                    return self._leg
+                return None
+            def lt_exec(self, _cmd):
+                pass
+            def activate(self):
+                pass
+
+        leg_in = FakeLegend(4.9, 1.09, 0.4, 0.08)
+        l1 = FakeLayer((0.0, 5.0, 1.0), (0.0, 1.1, 0.2), leg_in)
+        helper = SCOPE["_PubHelper"](None, {})
+        helper.legend(l1, small=True, pos="tr")
+        self.assertEqual(leg_in.ints["attach"], 0)
+        self.assertLessEqual(leg_in.vals["x"] + 0.4, 5.0)
+        self.assertLessEqual(leg_in.vals["y"] + 0.08, 1.1)
+
+        with self.assertRaises(ValueError):
+            helper.legend(l1, pos=(0.5, 1.15))
+
+        leg_out = FakeLegend(2.5, 1.25, 0.2, 0.05)
+        l2 = FakeLayer((0.0, 5.0, 1.0), (0.0, 1.1, 0.2), leg_out)
+        self.assertEqual(
+            helper.check_legends([l1, l2]),
+            {"legends_inside": False, "legends_checked": 2, "legends_outside": [2]},
+        )
+        self.assertEqual(
+            helper.check_legends([l1]),
+            {"legends_inside": True, "legends_checked": 1},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
