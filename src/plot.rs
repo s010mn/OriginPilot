@@ -40,10 +40,34 @@ pub struct PlotArgs {
     /// 折线图显示误差上限（Y 轴原单位）。保留所有原始数据，要求 X 严格递增。
     #[arg(long)]
     max_y_error: Option<f64>,
+    /// 二维版式。默认 publication，可用 classic 回退 0.5.0 外观。
+    #[arg(long, value_enum)]
+    #[serde(default)]
+    pub style: Option<Style>,
     /// 只在本机检查 CSV 并返回绘图参数，不连接 Origin。
     #[arg(long)]
     #[serde(skip)]
     pub dry_run: bool,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    clap::ValueEnum,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum Style {
+    /// 论文默认二维版式：克制色板、闭合四框内刻度、无框图例、Times New Roman 与中文宋体混排。
+    #[default]
+    Publication,
+    /// 保留 0.5.0 原有 Arial 与默认色板版式。
+    Classic,
 }
 
 #[derive(Debug, Clone, Copy, Default, clap::ValueEnum, serde::Serialize, serde::Deserialize)]
@@ -377,10 +401,12 @@ fn build_plot(args: &PlotArgs, data: CsvData) -> Result<PreparedPlot, Box<Receip
     }
     let x = &names[0];
     let (y, yerr) = names[1..].split_at(names.len() - 1 - args.yerr.len());
+    let style = args.style.unwrap_or_default();
     let mut summary = json!({
         "rows": rows, "kind": args.kind, "x": x, "y": y,
         "xlabel": args.xlabel.as_deref().unwrap_or(x),
         "ylabel": args.ylabel.as_deref().unwrap_or(if y.len() == 1 {&y[0]} else {"Value"}),
+        "style": style,
     });
     if !yerr.is_empty() {
         summary["yerr"] = json!(yerr);
@@ -401,7 +427,10 @@ fn build_plot(args: &PlotArgs, data: CsvData) -> Result<PreparedPlot, Box<Receip
     } else {
         None
     };
-    let data = serde_json::to_string(&(&summary, &columns, &keep)).expect("serializable plot data");
+    let mut payload_spec = summary.clone();
+    payload_spec["style_explicit"] = json!(args.style.is_some());
+    let data =
+        serde_json::to_string(&(&payload_spec, &columns, &keep)).expect("serializable plot data");
     let script = format!(
         "{}\ndraw_plot(*json.loads({}))\n",
         include_str!("../assets/plot.py"),
@@ -448,7 +477,7 @@ mod tests {
             result.summary,
             json!({
                 "rows": 9, "kind": "line", "x": "time", "y": ["reference", "response"],
-                "xlabel": "time", "ylabel": "Value"
+                "xlabel": "time", "ylabel": "Value", "style": "publication"
             })
         );
         crate::sandbox::fast_precheck_python(&result.script).unwrap();
@@ -473,7 +502,7 @@ mod tests {
             result.summary,
             json!({
                 "rows": 2, "kind": "line-symbol", "x": "时间", "y": ["B", "A,B"],
-                "xlabel": "时间", "ylabel": "量值"
+                "xlabel": "时间", "ylabel": "量值", "style": "publication"
             })
         );
     }

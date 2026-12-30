@@ -47,3 +47,4 @@ op.pages() 返回生成器，封装类型有限，不能单独用作完整许可
 plot 和 run-py 使用独立的 Origin.Application 实例，不清空桌面工程。仅执行可信脚本。
 Origin 内置 Python 使用 op.open(path, readonly=True) 重开项目，inspect 返回工作表与曲线数。
 脚本建图后调用 export_graph(gp) 即可生成同名 OPJU、PNG、PDF、SVG。导出目录或文件名冲突时请换新名称。
+run-py 命名空间内置 pub 样式助手：pub.colors / pub.bar_fills / pub.text(s) / pub.axes(layer, small=False, show_x_labels=True) / pub.legend(layer, small=False) / pub.column(layer, curve, index=0, total=2, color=None)。

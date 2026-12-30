@@ -61,8 +61,11 @@ def _spatial(layer,plot,tables,ztitle):
     return grid
 
 
-def _draw_series(layer,config,tables):
+def _draw_series(layer,config,tables,pub_mode=False):
     signals, bars, xref = [], [], None
+    colors = pub.colors if pub_mode else _COLORS
+    total_bars = sum(1 for p in config["plots"] if p["kind"] == "column")
+    bar_idx = 0
     for i,p in enumerate(config["plots"]):
         table, kind = p["table"],p["kind"]
         sheet,cols = tables.sheets[table],tables.data[table]
@@ -77,14 +80,24 @@ def _draw_series(layer,config,tables):
         curve=layer.add_plot(sheet,**args)
         if curve is None:
             raise RuntimeError("Cannot plot {}.{}".format(table,p["y"]))
-        curve.color=p["color"] or _COLORS[i%len(_COLORS)]
+        if pub_mode and kind == "column":
+            pub.column(layer, curve, index=bar_idx, total=total_bars, color=p["color"])
+            bar_idx += 1
+        else:
+            curve.color=p["color"] or colors[i%len(colors)]
         if p["dashed"]:
             curve.set_cmd("-d 2")
+            if pub_mode and kind in ("line", "line-symbol"):
+                curve.set_cmd("-w 600")
+        elif pub_mode and kind in ("line", "line-symbol"):
+            curve.set_cmd("-w 750")
         if kind in ("scatter","line-symbol"):
             curve.symbol_kind=(2,1,3,5)[i%4]
             curve.symbol_size=p["size"] or 6
             curve.symbol_interior=3 if i%2 else 0
-        signals.append((curve.index()+1,p["label"] if p["label"] is not None else p["y"]))
+        raw_lbl = p["label"] if p["label"] is not None else p["y"]
+        shown_lbl = pub.text(raw_lbl) if (pub_mode and raw_lbl) else raw_lbl
+        signals.append((curve.index()+1, shown_lbl))
         if p["yerr"] is not None:
             bars.append((curve.index()+2,cols[p["y"]],cols[p["yerr"]]))
     if config["zero"]:
@@ -94,7 +107,7 @@ def _draw_series(layer,config,tables):
         zero_name="Zero_"+str(len(tables.data[table]))
         zero_col=tables.append(table,zero_name,[0.0]*len(tables.data[table][first["x"]]))
         ref = layer.add_plot(tables.sheets[table], colx=xcol, coly=zero_col, type=_PLOT_TYPES["line"])
-        ref.color = "#718194"
+        ref.color = pub.zero_color if pub_mode else "#718194"
         ref.set_cmd("-d 2")
     layer.rescale()
     if config["legend"] is None:
@@ -107,8 +120,9 @@ def _draw_series(layer,config,tables):
         leg = layer.label("Legend")
         if leg is None:
             raise RuntimeError("Missing legend object")
-        leg.text = "\n".join(r"\l({}) {}".format(i, label) for i, label in signals if label)
-        layer.lt_exec("legend.font=font(Arial);")
+        leg.text = "\n".join("\\l({}) {}".format(i, label) for i, label in signals if label)
+        if not pub_mode:
+            layer.lt_exec("legend.font=font(Arial);")
         if config["ylim"] is None:
             lo, hi, _ = layer.ylim
             headroom = min(0.6, len(signals) * 0.09)
@@ -136,13 +150,16 @@ def _layout(layer,i,total,columns,rect):
         layer.set_float(prop,val)
 
 
-def _decorate(layer,config,axes,shared,small):
+def _decorate(layer,config,axes,shared,small,pub_mode=False):
+    titles = {}
     for axis in axes:
         text=config[axis+"label"]
         if text is None:
             text=config["plots"][0][axis]
+        rendered = pub.text(text) if (pub_mode and text) else text
+        titles[axis] = (text, rendered)
         if text:
-            set_axis_text(layer,axis,text)
+            set_axis_text(layer,axis,rendered)
         else:
             obj=layer.label({"x":"xb","y":"yl","z":"zb"}[axis])
             if obj is not None:
@@ -150,16 +167,27 @@ def _decorate(layer,config,axes,shared,small):
         limits=shared if axis=="x" and shared else config[axis+"lim"]
         if limits is not None:
             layer.axis(axis).set_limits(*limits)
-    layer.lt_exec("layer.x.label.font=font(Arial); layer.y.label.font=font(Arial);")
-    if axes == "xyz":
-        layer.lt_exec("layer.z.label.font=font(Arial);")
-    for label in ("xb", "yl", "zb", "zf", "Legend"):
-        if layer.label(label) is not None:
-            layer.lt_exec(label + ".font=font(Arial);")
-            if axes == "xy" and small:
-                layer.lt_exec(label + ".fsize=13;")
-    if axes == "xy" and small:
-        layer.lt_exec("layer.x.label.pt=11;layer.y.label.pt=11;")
+    show_x = config.get("show_x_labels") is not False
+    if pub_mode:
+        pub.axes(layer, small=small, show_x_labels=show_x)
+        pub.legend(layer, small=small)
+        for axis in axes:
+            raw_t, ren_t = titles[axis]
+            if raw_t:
+                titles[axis] = (raw_t, pub.capture_title(layer, axis, raw_t, ren_t))
+    else:
+        layer.lt_exec("layer.x.label.font=font(Arial); layer.y.label.font=font(Arial);")
+        if axes == "xyz":
+            layer.lt_exec("layer.z.label.font=font(Arial);")
+        for label in ("xb", "yl", "zb", "zf", "Legend"):
+            if layer.label(label) is not None:
+                layer.lt_exec(label + ".font=font(Arial);")
+                if axes == "xy" and small:
+                    layer.lt_exec(label + ".fsize=13;")
+        if axes == "xy" and small:
+            layer.lt_exec("layer.x.label.pt=11;layer.y.label.pt=11;")
+        if axes == "xy" and not show_x:
+            layer.lt_exec("layer.x.showlabel=0; layer.x.showLabels=0;")
     leg = layer.label("Legend")
     if leg is not None and axes == "xy":
         x0, x1, _ = layer.xlim
@@ -171,11 +199,16 @@ def _decorate(layer,config,axes,shared,small):
     if config["title"]:
         lo, hi, _ = layer.xlim
         low, high, _ = layer.ylim
-        title = layer.add_label(config["title"], lo + 0.02 * (hi - lo), high + 0.08 * (high - low))
+        panel_title = pub.text(config["title"]) if pub_mode else config["title"]
+        y_off = (0.15 if small else 0.10) if pub_mode else 0.08
+        x_off = 0.0 if pub_mode else 0.02
+        title = layer.add_label(panel_title, lo + x_off * (hi - lo), high + y_off * (high - low))
         if title is None:
             raise RuntimeError("Cannot add panel title")
-        title.set_int("font", op.lt_int("font(Arial)"))
+        font_expr = 'font("Times New Roman")' if pub_mode else "font(Arial)"
+        title.set_int("font", op.lt_int(font_expr))
         title.set_int("fsize", 14 if small else 17)
+    return titles
 
 
 def _check_plot_binding(entry, expected_type, layer_num, slot_num):
@@ -230,6 +263,8 @@ def _compose(spec,inputs):
     layers=spec["layers"]
     kind=layers[0]["plots"][0]["kind"]
     spatial=kind in _SPATIAL
+    style = spec.get("style") or ("classic" if spatial else "publication")
+    pub_mode = (not spatial) and (style == "publication")
     graph=op.new_graph(template=_SPATIAL.get(kind,"line"))
     matrix,intervals=None,None
     expected_counts=[]
@@ -241,7 +276,7 @@ def _compose(spec,inputs):
             p=config["plots"][0]
             matrix=_spatial(layer,p,tables,config["zlabel"] or p["z"])
         else:
-            found=_draw_series(layer,config,tables)
+            found=_draw_series(layer,config,tables,pub_mode=pub_mode)
             if found:
                 intervals=found
         count=len(config["plots"])+int(config["zero"])+sum(p["yerr"] is not None for p in config["plots"])
@@ -259,8 +294,9 @@ def _compose(spec,inputs):
         bounds=explicit or [min(graph[i].xlim[0] for i in members),max(graph[i].xlim[1] for i in members)]
         limits_by_layer.update(dict.fromkeys(members,bounds))
     axes="xyz" if spatial and kind!="contour" else "xy"
+    title_records = []
     for i,(layer,config) in enumerate(zip(graph,layers)):
-        _decorate(layer,config,axes,limits_by_layer.get(i),len(layers)>1)
+        title_records.append(_decorate(layer,config,axes,limits_by_layer.get(i),len(layers)>1,pub_mode=pub_mode))
         for p in config["plots"]:
             if p.get("annotate") is None:
                 continue
@@ -268,11 +304,12 @@ def _compose(spec,inputs):
             if len(data[p["x"]])>100:
                 raise ValueError("Choose a smaller annotation table (at most 100 labels)")
             low,high,_=layer.ylim
+            font_expr = 'font("Times New Roman")' if pub_mode else "font(Arial)"
             for x,y,v in zip(data[p["x"]],data[p["y"]],data[p["annotate"]]):
                 note=layer.add_label(format(v,".6g"),x,y)
                 note.set_float("x",x)
                 note.set_float("y",y+(high-low)*0.095)
-                note.set_int("font",op.lt_int("font(Arial)"))
+                note.set_int("font",op.lt_int(font_expr))
                 note.set_int("fsize",12)
 
     def frame(g):
@@ -296,16 +333,17 @@ def _compose(spec,inputs):
                 raise RuntimeError("Layer frame changed: {}".format(i+1))
             for a in axes:
                 axis=saved[i].axis(a)
-                title=config[a+"label"]
-                if title is not None and axis.title!=title:
-                    raise RuntimeError("Axis title did not survive saving: "+a)
+                if config[a+"label"] is not None:
+                    raw_t, ren_t = title_records[i][a]
+                    pub.verify_title(saved[i], a, raw_t, ren_t)
                 limits=limits_by_layer.get(i,config["xlim"]) if a=="x" else config[a+"lim"]
                 if limits and not all(math.isclose(t,u,abs_tol=1e-12) for t,u in zip(axis.limits,limits)):
                     raise RuntimeError("Axis limits changed: "+a)
         info={"tables":checked,"steps":tables.results,"frames":frames,"plot_counts":expected_counts,
               "x_groups":{k:limits_by_layer[v[0]] for k,v in groups.items()},
               "requested_kinds":[[p["kind"] for p in c["plots"]] for c in layers],
-              "verified_plot_types":[[p.get("type_id") for p in layer["plots"]] for layer in after["layers"]]}
+              "verified_plot_types":[[p.get("type_id") for p in layer["plots"]] for layer in after["layers"]],
+              "style_requested":style,"style_applied":style}
         if matrix is not None:
             grid,mapping=matrix
             ms=next(op.pages("m"))[0]

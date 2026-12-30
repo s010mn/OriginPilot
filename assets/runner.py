@@ -190,7 +190,9 @@ def _render(job, rec, reset):
                 raise RuntimeError(f"Origin did not export {ext}")
         if intervals is not None:
             rec["error_code"] = "verification_failed"
-            rec["verification"] = {"error_bars": _verify_intervals(str(stem) + ".svg", gp[0], *intervals)}
+            rec.setdefault("verification", {})["error_bars"] = _verify_intervals(
+                str(stem) + ".svg", gp[0], *intervals
+            )
             rec["error_code"] = None
 
     def describe_project():
@@ -241,6 +243,7 @@ def _render(job, rec, reset):
             "__name__": "__main__",
             "__file__": script_path,
             "op": op,
+            "pub": _PubHelper(op, rec),
             "graph_info": _graph_info,
             "set_axis_text": _axis_title,
             "export_graph": export_graph,

@@ -9,7 +9,9 @@ description: 在 Windows 上用 OriginPilot 和实机 OriginPro（目标 2020 �
 
 ## 先找到命令
 
-在解压目录使用 `$exe = (Resolve-Path .\origin2027.exe).Path`。已安装时用 `$exe = (Get-Command origin2027.exe).Source`。源码构建产物在 `target\release\origin2027.exe`。用 `& $exe --version` 检查版本，要求 0.5.0 或更新。环境未知或上次连接失败时运行 `& $exe doctor`。仅做离线检查可跳过。检查 `result.origin_version` 和 `result.engine`。2027 是实机验证版本。2020/2020b 自动选 `pyorigin`，自 2021 优先选 `originpro`。旧版报告 `unverified` 时先用随附样例在新目录验收，报告实际版本和通过范围。不要改 COM 注册，不要把命令名称当成 Origin 版本。
+在解压目录使用 `$exe = (Resolve-Path .\origin2027.exe).Path`。已安装时用 `$exe = (Get-Command origin2027.exe).Source`。源码构建产物在 `target\release\origin2027.exe`。用 `& $exe --version` 检查版本，要求 0.6.0 或更新。环境未知或上次连接失败时运行 `& $exe doctor`。仅做离线检查可跳过。检查 `result.origin_version` 和 `result.engine`。2027 是实机验证版本。2020/2020b 自动选 `pyorigin`，自 2021 优先选 `originpro`。旧版报告 `unverified` 时先用随附样例在新目录验收，报告实际版本和通过范围。不要改 COM 注册，不要把命令名称当成 Origin 版本。
+
+二维绘图命令（`plot`、`batch`、`calibrate`、二维 `compose`）自 0.6.0 起默认采用 `publication` 学术版式（闭合四框内刻度、无网格、透明无框图例、Times New Roman 常规刻度与中英文混排 `\f:SimSun(...)`、克制双主色与细黑边柱图）；需回退 0.5.0 原观感时显式传 `--style classic`。三维曲面、等高线与三维散点默认沿用 `classic`。
 
 ## 用 compose 组合科研任务
 
@@ -25,7 +27,7 @@ $r.result.verification | ConvertTo-Json -Depth 12
 & $exe inspect .\out\run.opju --rows 3
 ```
 
-- 清单用 `{"tables":{"run":"input.csv"},"steps":[],"layers":[{"plots":[{"table":"run","kind":"line","x":"x","y":"y"}]}]}` 起步。表头按原文引，路径相对清单。表和步骤 ID 用短英文。多层按 `columns` 自动排版，或为每层指定 `rect:[左,上,宽,高]`（页百分比）。`share_x:true` 或逐层 `x_group` 统一初始范围。每层填 `title,xlabel,ylabel,xlim,ylim` 等需要的项。图元可用 `label,color,size,annotate`（标注列），残差层用 `zero:true`。把 `--expect-layers` 改成实际层数。
+- 清单用 `{"tables":{"run":"input.csv"},"steps":[],"layers":[{"plots":[{"table":"run","kind":"line","x":"x","y":"y"}]}]}` 起步。表头按原文引，路径相对清单。表和步骤 ID 用短英文。多层按 `columns` 自动排版，或为每层指定 `rect:[左,上,宽,高]`（页百分比）。`share_x:true` 或逐层 `x_group` 统一初始范围，上层堆叠可用 `show_x_labels:false` 隐藏 X 刻度数字。每层填 `title,xlabel,ylabel,xlim,ylim` 等需要的项。图元可用 `label,color,size,annotate`（标注列），残差层用 `zero:true`。把 `--expect-layers` 改成实际层数。
 - `{"op":"fit","name":"m","table":"run","x":"x","y":"y","model":"ExpDec1","initial":{"t1":3},"lower":{"t1":0}}` 用 Origin NLFit 拟合已安装的单自变量显式模型，按模型改名、初值、上下界、固定参数。引用 `run` 里 `m_fit`、`m_residual`。看 `verification.steps.m.parameters` 和 RMSE，独立核验。需要扣背景或移动平均时先接 `transform`。
 - `{"op":"peaks","name":"pk","table":"run","x":"x","y":"y","baseline":"endpoints","edge_points":3,"min_height":1}` 生成 `pk_corrected` 等原表列及 `pk` 表的 `x,y,height,area,fwhm,left,right`。基线还可选列名、`zero`、`linear`。`windows` 为区间数组，`min_distance` 按 X 单位。报告实际基线、平滑、面积积分区间和半高宽口径。这是内置 Python 数值测量，未调用 Peak Analyzer。
 - `surface`、`scatter3d`、`contour` 单独成图，在图元填 `z`，三维层填 `zlabel`。曲面与等高线要求完整均匀网格，重开后检查 `verification.matrix` 的行列及 XY 映射，`verification.xyz` 是观测极值。不要擅自对散乱点插值。三维导出可能含位图，核对 `audit.report.counts` 和实际图片。查看正面轴、色标、图例、刻度是否完整。
@@ -116,4 +118,4 @@ $r | ConvertTo-Json -Depth 12
 
 ## 自定义绘图
 
-随附脚本要求 `originpro` 后端。不要在旧版中假定该包存在。只运行可信脚本。使用 Origin 内置 Python 的 `import originpro as op` 建工作表和图页，最后调用宿主提供的 `export_graph(gp)`。无需另写四个导出命令。运行 `& $exe run-py --script-file .\examples\curve.py --out-dir .\out --base-name custom --expect-layers 1`。查用法可执行 `& $exe doc --topic layers --plain`，另有 plots、symbols、text、objects、export、project。脚本中用 `ORIGIN2027_DEST_DIR` 查找已有文件，`ORIGIN2027_OUT_DIR` 是本次专用临时目录。只发布四种同名文件。自定义脚本的 `verified_rows` 通常为空，须另核源数据。脚本检查不能隔离恶意代码。
+随附脚本要求 `originpro` 后端。不要在旧版中假定该包存在。只运行可信脚本。使用 Origin 内置 Python 的 `import originpro as op` 建工作表和图页，可直接调用宿主注入的同源 `pub` 助手（`pub.colors`、`pub.bar_fills`、`pub.text(s)`、`pub.axes(layer)`、`pub.legend(layer)`、`pub.column(layer, curve, index, total)`），最后调用宿主提供的 `export_graph(gp)`。无需另写四个导出命令。运行 `& $exe run-py --script-file .\examples\curve.py --out-dir .\out --base-name custom --expect-layers 1`。查用法可执行 `& $exe doc --topic layers --plain`，另有 plots、symbols、text、objects、export、project。脚本中用 `ORIGIN2027_DEST_DIR` 查找已有文件，`ORIGIN2027_OUT_DIR` 是本次专用临时目录。只发布四种同名文件。自定义脚本的 `verified_rows` 通常为空，须另核源数据。脚本检查不能隔离恶意代码。

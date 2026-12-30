@@ -1,5 +1,13 @@
 # 更新记录
 
+## 0.6.0
+
+- 将二维论文默认版式 `publication` 设为 `plot`、`batch`、`calibrate` 与二维 `compose` 的默认外观，并保留 `--style classic`（以及清单中的 `"style":"classic"`）回退 0.5.0 原有 Arial 与色板。
+- 默认 `publication` 版式采用克制学术双主色与扩展色序（`#0A6DAF`、`#A72061`、`#059244`、`#AC5326`、`#926AAD`、`#767676`）、单柱柔蓝 `#4A89BC` 与分组轻灰/柔蓝柱体加 `0.60 pt` 细黑边、闭合四边 `0.70 pt` 黑框、仅左与下 `4.5 pt` 向内主刻度、无网格线、透明无框图例、常规字重 `Times New Roman` 刻度，以及中英文混排标题/图例自动按汉字连续段包裹 `\f:SimSun(...)` 并在写入与重开后双重校验。
+- `compose` 新增图层级 `show_x_labels`（布尔值，用于在多层堆叠中隐藏上层 X 刻度数字）与顶层 `style` 字段。三维曲面、等高线与三维散点默认沿用 `classic` 原生模板，显式请求 `publication` 或 `show_x_labels` 时在 `--dry-run` 阶段拒绝。
+- `run-py` 宿主命名空间新增同源 `pub` 辅助对象（`pub.colors`、`pub.bar_fills`、`pub.text(s)`、`pub.axes(layer)`、`pub.legend(layer)`、`pub.column(layer, curve, index, total)`），方便自定义脚本与内置命令共用同一套出版版式。
+- `PyOrigin` 后端隐式默认时自动安全降级至 `classic` 并在 `verification.style_fallback` 注明，显式传入 `--style publication` 时返回 `unsupported_style`。修复 `runner.py` 误差棒校验覆盖 `verification` 字典的问题。
+
 ## 0.5.0
 
 - 新增 [compose](docs/COMPOSE.md)。组合多表计算、原生 NLFit、残差、峰位与半高宽、面积、数值标注、误差棒、共享坐标范围和自定义图层位置。重开后同时核对各图元的原生类型编号（`type_id`）、数据集与范围引用。

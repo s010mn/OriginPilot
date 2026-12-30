@@ -30,6 +30,9 @@ pub struct Args {
     /// 残差轴标题，默认 Residual。残差为实测值减预测值。
     #[arg(long)]
     residual_label: Option<String>,
+    /// 二维版式。默认 publication，可用 classic 回退 0.5.0 外观。
+    #[arg(long, value_enum, default_value_t)]
+    style: plot::Style,
     /// 只在本机检查 CSV 并返回拟合结果，不连接 Origin。
     #[arg(long)]
     pub dry_run: bool,
@@ -172,6 +175,7 @@ pub fn prepare(args: &Args) -> Result<PreparedPlot, Box<Receipt>> {
         "xlabel": args.xlabel.as_deref().unwrap_or(x),
         "ylabel": args.ylabel.as_deref().unwrap_or(if count == 1 { &y[0] } else { "Value" }),
         "residual_label": args.residual_label.as_deref().unwrap_or("Residual"),
+        "style": args.style,
         "fits": fits,
     });
     let data = serde_json::to_string(&(&summary, &columns)).expect("serializable calibration data");
@@ -245,6 +249,7 @@ mod tests {
             json!({
                 "rows": 4, "x": "浓度", "y": ["甲","乙"], "yerr": ["误差甲","误差乙"],
                 "xlabel": "浓度 (mg/L)", "ylabel": "响应", "residual_label": "残差",
+                "style": "publication",
                 "fits": [
                     {"series":"甲","slope":2.0,"intercept":2.0,"r_squared":0.8,"rmse":0.5_f64.sqrt()},
                     {"series":"乙","slope":-1.0,"intercept":2.0,"r_squared":1.0,"rmse":0.0},

@@ -21,6 +21,9 @@ pub struct Args {
     /// 选择绘图接口，全批次共用。
     #[arg(long, value_enum, default_value_t)]
     engine: crate::Engine,
+    /// 覆盖整批任务的二维版式。未指定时按各任务设置或默认 publication 执行。
+    #[arg(long, value_enum)]
+    style: Option<plot::Style>,
     /// UTF-8 JSON 清单，CSV 相对路径从清单所在目录解析。
     manifest: PathBuf,
     /// 整批交付的新目录，不可指向已有目录。
@@ -142,6 +145,9 @@ fn run_batch(args: Args) -> Receipt {
             continue;
         }
         job.plot.csv = parent.join(&job.plot.csv);
+        if args.style.is_some() {
+            job.plot.style = args.style;
+        }
         match plot::prepare(&job.plot) {
             Ok(plan) => {
                 let mut source_file = PathBuf::new();

@@ -15,11 +15,12 @@ def _limits(low, high, divisions, headroom=0):
     return math.floor(low/step)*step, math.ceil(high/step)*step, step
 
 
-def _frame(layer, top, height):
+def _frame(layer, top, height, pub_mode=False):
     layer.set_int("unit", 1)
     for key, value in (("width", 78), ("height", height), ("left", 16), ("top", top)):
         layer.set_float(key, value)
-    layer.lt_exec("layer.x.label.font=font(Arial); layer.y.label.font=font(Arial);")
+    if not pub_mode:
+        layer.lt_exec("layer.x.label.font=font(Arial); layer.y.label.font=font(Arial);")
 
 
 def _fit_with_origin(book, sheet, spec):
@@ -47,7 +48,7 @@ def _fit_with_origin(book, sheet, spec):
     return native
 
 
-def _verify_calibration(spec, columns, expected, with_errors, indices, native):
+def _verify_calibration(spec, columns, expected, with_errors, indices, native, rendered_titles):
     books = list(op.pages("w"))
     graphs = list(op.pages("g"))
     if len(books) != 1 or len(graphs) != 1:
@@ -57,19 +58,20 @@ def _verify_calibration(spec, columns, expected, with_errors, indices, native):
         raise RuntimeError("The saved calibration table changed shape")
     for i, col in enumerate(columns):
         if sheet.to_list(i) != col:
-            raise RuntimeError(f"Column {i+1} changed after reopening")
+            raise RuntimeError("Column {} changed after reopening".format(i + 1))
     model = books[0][1]
     if model.name != "OLS" or model.rows != len(native) or model.cols != 5:
         raise RuntimeError("Coefficient table changed shape")
     for i, field in enumerate(("series", "slope", "intercept", "r_squared", "rmse")):
         if model.to_list(i) != [row[field] for row in native]:
-            raise RuntimeError(f"Saved OLS {field} changed")
+            raise RuntimeError("Saved OLS {} changed".format(field))
     saved = graph_info(graphs[0])
     if len(saved["layers"]) != 2:
         raise RuntimeError("Expected a calibration and a residual layer")
+    pub.verify_title(graphs[0][0], "y", spec["ylabel"], rendered_titles["ylabel"])
+    pub.verify_title(graphs[0][1], "x", spec["xlabel"], rendered_titles["xlabel"])
+    pub.verify_title(graphs[0][1], "y", spec["residual_label"], rendered_titles["residual_label"])
     top, bottom = saved["layers"]
-    if top["y"]["title"] != spec["ylabel"] or bottom["y"]["title"] != spec["residual_label"] or bottom["x"]["title"] != spec["xlabel"]:
-        raise RuntimeError("A calibration axis title did not survive saving")
     if top["x"]["range"] != bottom["x"]["range"]:
         raise RuntimeError("Calibration and residual X ranges differ")
     if any(a["plots"] != b["plots"] for a, b in zip(expected["layers"], saved["layers"])):
@@ -88,11 +90,15 @@ def _verify_calibration(spec, columns, expected, with_errors, indices, native):
         for layer, index, column in bind:
             if layer["plots"][index-1]["name"] != books[0].name + "_" + chr(65+column):
                 raise RuntimeError("Plot is linked to an unexpected worksheet column")
+    style = spec.get("style", "publication")
     return {"native_ols": native, "verified_rows": sheet.rows, "verified_columns": sheet.cols,
-            "series": indices, "zero_plot": 1, "shared_x_range": top["x"]["range"]}
+            "series": indices, "zero_plot": 1, "shared_x_range": top["x"]["range"],
+            "style_requested": style, "style_applied": style}
 
 
 def draw_calibration(spec, columns):
+    style = spec.get("style", "publication")
+    pub_mode = style == "publication"
     n = len(spec["y"])
     errs = len(spec["yerr"])
     fit = 1 + n + errs
@@ -115,11 +121,11 @@ def draw_calibration(spec, columns):
     graph = op.new_graph(template="line")
     top = graph[0]
     bottom = graph.add_layer()
-    _frame(top, 6, 48)
-    _frame(bottom, 63, 22)
-    colors = ("#1765A4", "#CA511C", "#00836D", "#7955A4")
+    _frame(top, 6, 48, pub_mode=pub_mode)
+    _frame(bottom, 63, 22, pub_mode=pub_mode)
+    colors = pub.colors[:4] if pub_mode else ("#1765A4", "#CA511C", "#00836D", "#7955A4")
     zero = bottom.add_plot(sheet, colx=0, coly=len(columns)-1, type="l")
-    zero.color = "#737F8A"
+    zero.color = pub.zero_color if pub_mode else "#737F8A"
     zero.set_cmd("-d 2", "-w 700")
     indices = []
     ylow, yhigh = math.inf, -math.inf
@@ -127,6 +133,8 @@ def draw_calibration(spec, columns):
         color = colors[i]
         line = top.add_plot(sheet, colx=0, coly=fit+i, type="l")
         line.color = color
+        if pub_mode:
+            line.set_cmd("-w 750")
         signal = top.add_plot(sheet, colx=0, coly=i+1, colyerr=n+i+1 if errs else -1, type="s")
         residual = bottom.add_plot(sheet, colx=0, coly=resid+i, type="s")
         for p in (signal, residual):
@@ -153,27 +161,50 @@ def draw_calibration(spec, columns):
     top.set_ylim(*_limits(ylow, yhigh, 8, 0.115*n))
     rmax = max(abs(x) for col in columns[resid:resid+n] for x in col)
     bottom.set_ylim(*_limits(-rmax, rmax, 4))
-    top.lt_exec("layer.x.showLabels=0;")
     for layer in (top, bottom):
         layer.set_float("x.anchor", start)
     if top.label("xb") is not None:
         top.remove_label("xb")
-    set_axis_text(top, "y", spec["ylabel"])
-    set_axis_text(bottom, "x", spec["xlabel"])
-    set_axis_text(bottom, "y", spec["residual_label"])
-    top.lt_exec("yl.font=font(Arial);")
-    bottom.lt_exec("xb.font=font(Arial); yl.font=font(Arial);")
+    rendered_titles = {
+        "xlabel": pub.text(spec["xlabel"]) if pub_mode else spec["xlabel"],
+        "ylabel": pub.text(spec["ylabel"]) if pub_mode else spec["ylabel"],
+        "residual_label": pub.text(spec["residual_label"]) if pub_mode else spec["residual_label"],
+    }
+    set_axis_text(top, "y", rendered_titles["ylabel"])
+    set_axis_text(bottom, "x", rendered_titles["xlabel"])
+    set_axis_text(bottom, "y", rendered_titles["residual_label"])
+    if pub_mode:
+        pub.axes(top, small=True, show_x_labels=False)
+        pub.axes(bottom, small=True, show_x_labels=True)
+        rendered_titles["ylabel"] = pub.capture_title(top, "y", spec["ylabel"], rendered_titles["ylabel"])
+        rendered_titles["xlabel"] = pub.capture_title(bottom, "x", spec["xlabel"], rendered_titles["xlabel"])
+        rendered_titles["residual_label"] = pub.capture_title(bottom, "y", spec["residual_label"], rendered_titles["residual_label"])
+    else:
+        top.lt_exec("layer.x.showLabels=0;")
+        top.lt_exec("yl.font=font(Arial);")
+        bottom.lt_exec("xb.font=font(Arial); yl.font=font(Arial);")
     if bottom.label("Legend") is not None:
         bottom.remove_label("Legend")
     top.lt_exec("legend -r;")
     legend = top.label("Legend")
     if legend is None:
         raise RuntimeError("Missing calibration legend")
-    legend.text = "\n".join(r"\l({0}) %({0},@L)".format(s["signal_plot"]) for s in indices)
-    top.lt_exec("legend.font=font(Arial);")
+    leg_lines = []
+    for s in indices:
+        if pub_mode:
+            encoded = pub.text(s["series"])
+            if encoded != s["series"]:
+                leg_lines.append("\\l({}) {}".format(s["signal_plot"], encoded))
+                continue
+        leg_lines.append("\\l({0}) %({0},@L)".format(s["signal_plot"]))
+    legend.text = "\n".join(leg_lines)
+    if pub_mode:
+        pub.legend(top, small=True)
+    else:
+        top.lt_exec("legend.font=font(Arial);")
     expected = graph_info(graph)
     def verify():
-        return _verify_calibration(spec, columns, expected, bool(errs), indices, native)
+        return _verify_calibration(spec, columns, expected, bool(errs), indices, native, rendered_titles)
     bars = [(pair["signal_plot"]+1, columns[i+1], columns[n+i+1])
             for i, pair in enumerate(indices)] if errs else []
     export_graph(graph, verify=verify, intervals=(columns[0], bars) if bars else None)

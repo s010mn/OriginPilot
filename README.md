@@ -71,8 +71,9 @@ $job = @('plot', '.\examples\demo.csv', '--x', 'time', '--y', 'reference', 'resp
 & $exe @job --reuse
 ```
 
-- `--dry-run` 只检查数据和参数，返回列名、行数、图型与轴标题。不会启动 Origin，也不会检查磁盘重名。
-- `--kind` 支持 `line`、`line-symbol`、`scatter`、`column`。`--width-mm` 是检查印刷字号时的目标宽度。内置绘图导出宽 2400 像素的 PNG。
+- `--dry-run` 只检查数据和参数，返回列名、行数、图型、版式与轴标题。不会启动 Origin，也不会检查磁盘重名。
+- `--kind` 支持 `line`、`line-symbol`、`scatter`、`column`。`--style` 默认 `publication`（闭合四框内刻度、克制学术色板、无框透明图例、常规 Times New Roman 与中文宋体混排，柱图带 `0.60 pt` 细黑边）；需要 0.5.0 原有 Arial 外观时传 `--style classic`。`--width-mm` 是检查印刷字号时的目标宽度。内置绘图导出宽 2400 像素的 PNG。
+- `PyOrigin` 后端在省略 `--style` 时自动回退到 `classic` 并在回执 `verification.style_fallback` 注明；显式指定 `--style publication` 时返回 `unsupported_style`。透明无框图例因缺少白底矩形边界，审计会按预期标记 `LEGEND_UNCHECKED` / `review`，请打开 PNG 复核。
 - 首次和后续调用都加 `--reuse` 才能复用。在可信目录保留同名 `.originpilot.json` 和四份文件。命中时校验绘图请求、版本、检查参数和四个 SHA-256，返回原 `run_id` 和 `result.replayed=true`。这次没有重新绘图或重开 OPJU。换机、升级 Origin 或修改模板后如需新图，请换名重画。回执无签名。
 - 已有文件不覆盖。生成在独立临时目录中进行，核验后逐文件移入目标目录。若发布中途遇到同名文件，`artifacts` 仅列已发布的部分。图检失败时保留已生成文件供排查。
 
@@ -84,7 +85,7 @@ $job = @('plot', '.\examples\demo.csv', '--x', 'time', '--y', 'reference', 'resp
 & $exe scan .\bundle\overview.png .\bundle\detail.png
 ```
 
-清单见 [batch.json](examples/batch.json)。每个任务有文件名 `name` 和 `csv`，相对路径按清单位置解析。可选 `kind`、`x`、`y` 数组、`xlabel`、`ylabel` 和 `max_y_error`。清单上限 1 MiB，共 1 至 256 项。先预检全部输入，有错查 `result.issues`。执行时先把各项输入写到本机临时目录，逐份校验并载入。一个后台实例依次生成独立工程，每次清空上一个私有工程，全部通过才将临时目录改名发布。目标目录必须尚不存在，整批默认限时 600 秒，可加 `--timeout` 调整。
+清单见 [batch.json](examples/batch.json)。每个任务有文件名 `name` 和 `csv`，相对路径按清单位置解析。可选 `kind`、`x`、`y` 数组、`xlabel`、`ylabel`、`style` 和 `max_y_error`，也可通过命令行的 `--style classic` 或 `--style publication` 统一覆盖整批版式。清单上限 1 MiB，共 1 至 256 项。先预检全部输入，有错查 `result.issues`。执行时先把各项输入写到本机临时目录，逐份校验并载入。一个后台实例依次生成独立工程，每次清空上一个私有工程，全部通过才将临时目录改名发布。目标目录必须尚不存在，整批默认限时 600 秒，可加 `--timeout` 调整。
 
 两个任务应返回 8 个 `artifacts`。各图的行数、曲线数和检查意见在 `result.jobs`。目录中另有 `batch.originpilot.json`，用 `--reuse` 重复提交会验证请求和所有文件，任何一份变化都会拒绝复用。开关和版本会影响复用键，已安装 Origin 版本和模板变动需主动换目录。
 
@@ -136,7 +137,7 @@ if (!(Test-Path "$skills\originpilot")) { Copy-Item .\skills\originpilot $skills
 & $exe --help
 ```
 
-`audit` 离线运行。`--expect-layers` 自动开启图检。检查结果受 SVG 结构和字体影响，无法保证没有遮挡。`run-py` 只执行可信代码，导出时调用 `export_graph(gp)`。`ORIGIN2027_OUT_DIR` 是临时目录，`ORIGIN2027_DEST_DIR` 指向最终目录。仅发布与 `ORIGIN2027_BASE_NAME` 同名的四种文件。脚本预检不能隔离恶意代码。只打开可信工程。工具对生成的工程执行 12 个窗口上限检查。
+`audit` 离线运行。`--expect-layers` 自动开启图检。检查结果受 SVG 结构和字体影响，无法保证没有遮挡。`run-py` 只执行可信代码，导出时调用 `export_graph(gp)`，宿主同时注入同源的 `pub` 样式助手（`pub.colors`、`pub.bar_fills`、`pub.text(s)`、`pub.axes(layer)`、`pub.legend(layer)`、`pub.column(layer, curve, index, total)`）。`ORIGIN2027_OUT_DIR` 是临时目录，`ORIGIN2027_DEST_DIR` 指向最终目录。仅发布与 `ORIGIN2027_BASE_NAME` 同名的四种文件。脚本预检不能隔离恶意代码。只打开可信工程。工具对生成的工程执行 12 个窗口上限检查。
 
 `status`、`lt` 和 `dismiss` 是单独的桌面诊断命令。日常绘图无需调用。`dismiss` 仅请求关闭已识别的图层过小提示。用户数据、工程、SVG 和回执可能含敏感信息，应留在本机。
 

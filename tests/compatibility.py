@@ -80,6 +80,68 @@ class EngineTests(unittest.TestCase):
             self.assertFalse(op.open("demo.opju", readonly=True))
         self.assertEqual(calls, [("demo.opju", True)])
 
+    def test_pub_text_wraps_only_cjk_runs_and_preserves_escapes(self):
+        pub_text = SCOPE["_pub_text"]
+        cases = [
+            ("Concentration (mg/L)", "Concentration (mg/L)"),
+            ("压力 (MPa) Δt − 0.05", r"\f:SimSun(压力) (MPa) Δt − 0.05"),
+            ("直接差分（217 峰）", r"\f:SimSun(直接差分（)217 \f:SimSun(峰）)"),
+            ("压差 Δp\n(MPa)", "\\f:SimSun(压差) Δp\n(MPa)"),
+            (r"Ψ(\i(r) )", r"Ψ(\i(r) )"),
+            (r"\f:SimSun(压力) P/MPa", r"\f:SimSun(压力) P/MPa"),
+            ("%(1,@L)", "%(1,@L)"),
+            ("（123）", "（123）"),
+            ("", ""),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(pub_text(raw), expected)
+
+    def test_pub_verify_title_accepts_encoded_or_plain_and_rejects_corruption(self):
+        capture = SCOPE["_pub_capture_title"]
+        verify = SCOPE["_pub_verify_title"]
+
+        def fake_layer(label_text, axis_title):
+            lbl = None if label_text is None else SimpleNamespace(text=label_text)
+            ax = SimpleNamespace(title=axis_title)
+            return SimpleNamespace(label=lambda _k: lbl, axis=lambda _a: ax)
+
+        raw = "压力 P/MPa"
+        ren = SCOPE["_pub_text"](raw)
+        localized = r"\f:默认: 宋体(压力) P/MPa"
+        self.assertEqual(capture(fake_layer(ren, ren), "y", raw, ren), ren)
+        self.assertEqual(capture(fake_layer(localized, localized), "y", raw, ren), localized)
+        for bad_written in (raw, r"\f:默认: 宋体(压力) P/kPa", None):
+            with self.assertRaises(RuntimeError):
+                capture(fake_layer(bad_written, raw), "y", raw, ren)
+        verify(fake_layer(localized, localized), "y", raw, localized)
+        verify(fake_layer(localized, raw), "y", raw, localized)
+        verify(fake_layer(None, ""), "x", "", "")
+        for bad_label, bad_axis in [
+            (raw, raw),
+            (localized, "P/MPa"),
+            (None, localized),
+            (localized, "压力 P/kPa"),
+        ]:
+            with self.assertRaises(RuntimeError):
+                verify(fake_layer(bad_label, bad_axis), "y", raw, localized)
+
+    def test_pub_helper_records_style_and_flags_unsupported(self):
+        rec = {"engine": "pyorigin"}
+        helper = SCOPE["_PubHelper"](None, rec)
+        helper.record_style("publication", "classic", "pyorigin_backend")
+        self.assertEqual(
+            rec["verification"],
+            {
+                "style_requested": "publication",
+                "style_applied": "classic",
+                "style_fallback": "pyorigin_backend",
+            },
+        )
+        with self.assertRaises(RuntimeError):
+            helper.unsupported_style("needs originpro")
+        self.assertEqual(rec["error_code"], "unsupported_style")
+
 
 if __name__ == "__main__":
     unittest.main()
