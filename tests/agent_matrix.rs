@@ -171,6 +171,7 @@ fn handles_one_hundred_offline_plot_requests() {
         for (case, csv, options, mut expected) in valid_cases.iter().cloned() {
             let context = format!("{case} ({filename})");
             expected["xlabel"] = json!(label.unwrap_or(expected["x"].as_str().unwrap()));
+            expected["style"] = json!("publication");
             let receipt = plot_receipt(Some(csv.as_bytes()), options, 0, &context);
             assert_eq!(receipt["command"], "plot", "{context}");
             assert_eq!(receipt["error"], Value::Null, "{context}");

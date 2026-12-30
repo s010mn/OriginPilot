@@ -216,3 +216,39 @@ fn engine_is_explicit_and_batch_is_bounded() {
     cli(tmp.path(), &["doctor", "--engine", "unsafe"], 2);
     assert!(!tmp.path().join("out").exists());
 }
+
+#[test]
+fn batch_supports_per_job_style_and_cli_override() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("a.csv"), "x,y\n0,1\n1,2\n").unwrap();
+    let spec = json!({
+        "jobs": [
+            {"name": "default_pub", "csv": "a.csv"},
+            {"name": "explicit_classic", "csv": "a.csv", "style": "classic"}
+        ]
+    });
+    fs::write(tmp.path().join("mix.json"), spec.to_string()).unwrap();
+    let mixed = cli(
+        tmp.path(),
+        &["batch", "mix.json", "--out-dir", "out", "--dry-run"],
+        0,
+    );
+    assert_eq!(mixed["result"]["jobs"][0]["plot"]["style"], "publication");
+    assert_eq!(mixed["result"]["jobs"][1]["plot"]["style"], "classic");
+
+    let forced = cli(
+        tmp.path(),
+        &[
+            "batch",
+            "mix.json",
+            "--out-dir",
+            "out",
+            "--style",
+            "classic",
+            "--dry-run",
+        ],
+        0,
+    );
+    assert_eq!(forced["result"]["jobs"][0]["plot"]["style"], "classic");
+    assert_eq!(forced["result"]["jobs"][1]["plot"]["style"], "classic");
+}

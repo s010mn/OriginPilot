@@ -797,6 +797,9 @@ pub fn render(source: Source, output: &crate::Output, allow_partial: bool) -> Re
                 "engine_unavailable" => {
                     "This operation requires Origin with the originpro Python package. Run doctor --engine originpro."
                 }
+                "unsupported_style" => {
+                    "Explicit publication style requires the originpro backend. Use --style classic or Origin 2021+ with originpro."
+                }
                 "target_not_found" => {
                     "Run inspect on the source OPJU and use the exact graph name and one-based layer or plot index."
                 }

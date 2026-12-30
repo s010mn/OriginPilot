@@ -1,4 +1,187 @@
 import math
+import re
+
+
+_PUB_COLORS = ("#0A6DAF", "#A72061", "#059244", "#AC5326", "#926AAD", "#767676")
+_PUB_BAR_SINGLE = "#4A89BC"
+_PUB_BAR_FILLS = ("#D9D9D9", "#4A89BC", "#C2E3D0", "#F6E4D0", "#F5EBF4", "#C9C9C9")
+_PUB_ZERO_COLOR = "#767676"
+_CJK_PUNCT = "\u3001\u3002\u300a\u300b\u3010\u3011\uff01\uff08\uff09\uff0c\uff1a\uff1b\uff1f"
+
+
+def _is_cjk_ideograph(ch):
+    return ("\u4e00" <= ch <= "\u9fff") or ("\u3400" <= ch <= "\u4dbf")
+
+
+def _pub_text(text):
+    if not isinstance(text, str) or not text or "\\" in text or "%(" in text:
+        return text
+    if not any(_is_cjk_ideograph(ch) for ch in text):
+        return text
+    out = []
+    buf = []
+    in_cjk = False
+    for ch in text:
+        flag = _is_cjk_ideograph(ch) or (ch in _CJK_PUNCT)
+        if flag != in_cjk:
+            if buf:
+                seg = "".join(buf)
+                if in_cjk and any(_is_cjk_ideograph(c) for c in seg):
+                    out.append("\\f:SimSun(" + seg + ")")
+                else:
+                    out.append(seg)
+                buf = []
+            in_cjk = flag
+        buf.append(ch)
+    if buf:
+        seg = "".join(buf)
+        if in_cjk and any(_is_cjk_ideograph(c) for c in seg):
+            out.append("\\f:SimSun(" + seg + ")")
+        else:
+            out.append(seg)
+    return "".join(out)
+
+
+def _pub_written_matches(rendered, written):
+    if not isinstance(written, str):
+        return False
+    if written == rendered:
+        return True
+    parts = rendered.split("\\f:SimSun(")
+    if len(parts) == 1:
+        return False
+    pattern = "^" + re.escape(parts[0])
+    for part in parts[1:]:
+        pattern += r"\\f:[^()\\]+\(" + re.escape(part)
+    pattern += "$"
+    return re.match(pattern, written) is not None
+
+
+def _pub_capture_title(layer, axis, raw, rendered):
+    if rendered == raw:
+        return rendered
+    key = {"x": "xb", "y": "yl", "z": "zb"}[axis]
+    obj = layer.label(key)
+    written = obj.text if obj is not None else None
+    if not _pub_written_matches(rendered, written):
+        raise RuntimeError("Origin altered formatted axis title while writing: " + axis)
+    return written
+
+
+def _pub_verify_title(layer, axis, raw, expected):
+    key = {"x": "xb", "y": "yl", "z": "zb"}[axis]
+    obj = layer.label(key)
+    if raw == "":
+        if obj is not None and obj.text != "":
+            raise RuntimeError("Empty axis title did not survive saving: " + axis)
+        return
+    actual_axis = layer.axis(axis).title
+    if expected == raw:
+        if actual_axis != raw:
+            raise RuntimeError("Axis title did not survive saving: " + axis)
+        return
+    if obj is None or obj.text != expected:
+        raise RuntimeError("Formatted axis title did not survive saving: " + axis)
+    if actual_axis not in (expected, raw):
+        raise RuntimeError("Reopened axis title diverged from source: " + axis)
+
+
+def _pub_style_axes(layer, small=False, show_x_labels=True):
+    tick_pt = 12 if small else 16
+    title_pt = 14 if small else 18
+    show_x = 1 if show_x_labels else 0
+    layer.lt_exec(
+        "layer.x.showAxes=3; layer.y.showAxes=3;"
+        "layer.x.thickness=0.70; layer.y.thickness=0.70;"
+        "layer.x2.thickness=0.70; layer.y2.thickness=0.70;"
+        "layer.x.color=color(0,0,0); layer.y.color=color(0,0,0);"
+        "layer.x2.color=color(0,0,0); layer.y2.color=color(0,0,0);"
+        "layer.x2.ticks=0; layer.y2.ticks=0; layer.x2.showlabel=0; layer.y2.showlabel=0;"
+        "layer.x.ticks=1; layer.y.ticks=1; layer.x.minorTicks=0; layer.y.minorTicks=0;"
+        "layer.x.ticklength=4.5; layer.y.ticklength=4.5;"
+        "layer.x.grid.majorLines=0; layer.y.grid.majorLines=0;"
+        "layer.x.grid.minorLines=0; layer.y.grid.minorLines=0;"
+        'layer.x.label.font=font("Times New Roman"); layer.y.label.font=font("Times New Roman");'
+        "layer.x.label.bold=0; layer.y.label.bold=0;"
+        "layer.x.label.pt={0}; layer.y.label.pt={0};"
+        "layer.y.showlabel=1; layer.x.showlabel={1}; layer.x.showLabels={1};".format(
+            tick_pt, show_x
+        )
+    )
+    for name in ("xb", "yl"):
+        if layer.label(name) is not None:
+            layer.lt_exec(
+                '{0}.font=font("Times New Roman"); {0}.bold=0; {0}.fsize={1};'.format(
+                    name, title_pt
+                )
+            )
+
+
+def _pub_style_legend(layer, small=False):
+    leg = layer.label("Legend")
+    if leg is not None:
+        leg_pt = 12 if small else 14
+        if hasattr(leg, "set_int"):
+            leg.set_int("background", 0)
+        layer.lt_exec(
+            'legend.background=0; legend.font=font("Times New Roman");'
+            "legend.bold=0; legend.fsize={0};".format(leg_pt)
+        )
+
+
+def _pub_style_column(layer, curve, index=0, total=2, color=None):
+    fill = color or (_PUB_BAR_SINGLE if total == 1 else _PUB_BAR_FILLS[index % len(_PUB_BAR_FILLS)])
+    curve.color = fill
+    ref = curve.lt_range() if hasattr(curve, "lt_range") else None
+    if isinstance(ref, str) and ref:
+        layer.lt_exec(
+            "{range opBar=" + ref + "; set opBar -pbc 1; set opBar -pbw 0.60; set opBar -pbs 0;}"
+        )
+    elif hasattr(curve, "set_cmd"):
+        curve.set_cmd("-pbc 1", "-pbw 0.60", "-pbs 0")
+
+
+class _PubHelper(object):
+    colors = _PUB_COLORS
+    bar_single = _PUB_BAR_SINGLE
+    bar_fills = _PUB_BAR_FILLS
+    zero_color = _PUB_ZERO_COLOR
+
+    def __init__(self, op_mod, rec):
+        self._op = op_mod
+        self._rec = rec
+
+    @property
+    def engine(self):
+        return self._rec.get("engine")
+
+    def text(self, value):
+        return _pub_text(value)
+
+    def axes(self, layer, small=False, show_x_labels=True):
+        _pub_style_axes(layer, small=small, show_x_labels=show_x_labels)
+
+    def legend(self, layer, small=False):
+        _pub_style_legend(layer, small=small)
+
+    def column(self, layer, curve, index=0, total=2, color=None):
+        _pub_style_column(layer, curve, index=index, total=total, color=color)
+
+    def capture_title(self, layer, axis, raw, rendered):
+        return _pub_capture_title(layer, axis, raw, rendered)
+
+    def verify_title(self, layer, axis, raw, expected):
+        _pub_verify_title(layer, axis, raw, expected)
+
+    def record_style(self, requested, applied, fallback=None):
+        info = {"style_requested": requested, "style_applied": applied}
+        if fallback is not None:
+            info["style_fallback"] = fallback
+        self._rec.setdefault("verification", {}).update(info)
+
+    def unsupported_style(self, message):
+        self._rec["error_code"] = "unsupported_style"
+        raise RuntimeError(message)
 
 
 def _axis_title(layer, axis, value):

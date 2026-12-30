@@ -15,6 +15,9 @@ use std::{
 pub struct Args {
     /// UTF-8 JSON。相对 CSV 路径以此文件所在目录为基准。
     pub file: PathBuf,
+    /// 覆盖清单中的二维版式。三维与等高线图仅允许省略或使用 classic。
+    #[arg(long, value_enum)]
+    pub style: Option<plot::Style>,
     /// 离线检查列引用、变换和布局。实际拟合与绘图需执行时验证。
     #[arg(long)]
     pub dry_run: bool,
@@ -35,6 +38,8 @@ struct Plan {
     columns: usize,
     #[serde(default)]
     share_x: bool,
+    #[serde(default)]
+    style: Option<plot::Style>,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(untagged)]
@@ -136,6 +141,8 @@ struct Layer {
     legend: Option<bool>,
     x_group: Option<String>,
     rect: Option<[f64; 4]>,
+    #[serde(default)]
+    show_x_labels: Option<bool>,
     #[serde(default)]
     zero: bool,
 }
@@ -339,7 +346,11 @@ fn check_steps(plan: &Plan, cols: &mut Columns) -> Checked<()> {
     Ok(())
 }
 
-fn check_layers(plan: &Plan, cols: &Columns) -> Checked<()> {
+fn check_layers(
+    plan: &Plan,
+    cols: &Columns,
+    cli_style: Option<plot::Style>,
+) -> Checked<plot::Style> {
     let manual = plan.layers.iter().any(|l| l.rect.is_some());
     if plan.layers.is_empty()
         || plan.layers.len() > 9
@@ -446,17 +457,34 @@ fn check_layers(plan: &Plan, cols: &Columns) -> Checked<()> {
             }
         }
     }
-    Ok(())
+    let is_spatial = plan
+        .layers
+        .first()
+        .and_then(|l| l.plots.first())
+        .is_some_and(|p| matches!(p.kind, Kind::Scatter3d | Kind::Surface | Kind::Contour));
+    let requested = cli_style.or(plan.style);
+    if is_spatial {
+        if requested == Some(plot::Style::Publication) {
+            return Err(bad(
+                "publication style applies to 2D XY plots; omit style or use classic for surface, contour and scatter3d",
+            ));
+        }
+        if plan.layers.iter().any(|l| l.show_x_labels.is_some()) {
+            return Err(bad("show_x_labels applies only to 2D XY layers"));
+        }
+        return Ok(plot::Style::Classic);
+    }
+    Ok(requested.unwrap_or(plot::Style::Publication))
 }
 
-fn prepare(file: &Path) -> Checked<(Value, String)> {
+fn prepare(file: &Path, cli_style: Option<plot::Style>) -> Checked<(Value, String)> {
     let read_err = |e: std::io::Error| bad(format!("Cannot read manifest {}: {e}", file.display()));
     if fs::metadata(file).map_err(read_err)?.len() > 1024 * 1024 {
         return Err(bad("Manifest exceeds 1 MiB"));
     }
     let raw = fs::read_to_string(file).map_err(read_err)?;
     let mut stream = serde_json::Deserializer::from_str(raw.trim_start_matches('\u{feff}'));
-    let spec = Plan::deserialize(&mut stream).map_err(|e| bad(e.to_string()))?;
+    let mut spec = Plan::deserialize(&mut stream).map_err(|e| bad(e.to_string()))?;
     stream.end().map_err(|e| bad(e.to_string()))?;
     if !(1..=16).contains(&spec.tables.len()) || spec.steps.len() > 32 {
         return Err(bad("Expected 1..16 input tables and at most 32 steps"));
@@ -506,8 +534,9 @@ fn prepare(file: &Path) -> Checked<(Value, String)> {
         );
     }
     check_steps(&spec, &mut cols)?;
-    check_layers(&spec, &cols)?;
-    let summary = json!({"columns":cols,"source_rows":rows,"layers":spec.layers.len(),"steps":spec.steps.len()});
+    let effective_style = check_layers(&spec, &cols, cli_style)?;
+    spec.style = Some(effective_style);
+    let summary = json!({"columns":cols,"source_rows":rows,"layers":spec.layers.len(),"steps":spec.steps.len(),"style":effective_style});
     let payload = serde_json::to_string(&(&spec, &data)).expect("finite input");
     let script = format!(
         "{}\n{}\n{}\n_compose(*json.loads({}))\n",
@@ -520,7 +549,10 @@ fn prepare(file: &Path) -> Checked<(Value, String)> {
 }
 
 pub fn run(args: Args, output: Output) -> Receipt {
-    let mut r = match output.validate().and_then(|()| prepare(&args.file)) {
+    let mut r = match output
+        .validate()
+        .and_then(|()| prepare(&args.file, args.style))
+    {
         Err(e) => *e,
         Ok((s, _))
             if output

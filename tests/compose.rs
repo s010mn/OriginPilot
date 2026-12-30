@@ -95,7 +95,49 @@ fn resolves_relative_paths_and_chained_columns_from_a_bom_manifest() {
     );
     assert_eq!(result["steps"], 3);
     assert_eq!(result["layers"], 2);
+    assert_eq!(result["style"], "publication");
     compose(&raw, &["--expect-layers", "1"], Some("invalid_plan"));
+}
+
+#[test]
+fn resolves_style_defaults_overrides_and_spatial_restrictions() {
+    let mut spec = plan();
+    assert_eq!(
+        compose(&spec.to_string(), &[], None)["style"],
+        "publication"
+    );
+    assert_eq!(
+        compose(&spec.to_string(), &["--style", "classic"], None)["style"],
+        "classic"
+    );
+    spec["style"] = json!("classic");
+    assert_eq!(compose(&spec.to_string(), &[], None)["style"], "classic");
+    assert_eq!(
+        compose(&spec.to_string(), &["--style", "publication"], None)["style"],
+        "publication"
+    );
+    spec["layers"][0]["show_x_labels"] = json!(false);
+    compose(&spec.to_string(), &[], None);
+
+    // Spatial plots default to classic and reject explicit publication or show_x_labels.
+    let mut spatial = plan();
+    spatial["layers"][0]["plots"][0]["kind"] = json!("contour");
+    spatial["layers"][0]["plots"][0]["z"] = json!("z");
+    assert_eq!(compose(&spatial.to_string(), &[], None)["style"], "classic");
+    assert_eq!(
+        compose(&spatial.to_string(), &["--style", "classic"], None)["style"],
+        "classic"
+    );
+    compose(
+        &spatial.to_string(),
+        &["--style", "publication"],
+        Some("invalid_plan"),
+    );
+    spatial["style"] = json!("publication");
+    reject(&spatial);
+    spatial["style"] = json!("classic");
+    spatial["layers"][0]["show_x_labels"] = json!(false);
+    reject(&spatial);
 }
 
 #[test]

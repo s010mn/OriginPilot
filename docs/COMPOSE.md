@@ -63,7 +63,8 @@ UTF-8 JSON 文件最多 1 MiB。最小例子如下。
 
 ## 图层与三维数据
 
-- 常规布局用顶层 `columns` 指定 1 至 3 列，最多 3 行。或给每层写 `"rect":[15,9,79,31]`，即相距页面左、上边缘的位置以及宽、高，单位为页面百分比，图框不得重叠。为刻度、图例和标题留白。`title` 指定面板标题，`xlabel`、`ylabel` 指定轴标题，`xlim`、`ylim` 用递增的两个数指定范围。`zero:true` 增加单独的零参考线。`legend` 控制图例。
+- 顶层可选 `"style": "publication"`（二维默认）或 `"classic"`（0.5.0 原有 Arial 外观），命令行 `--style` 优先级高于清单字段。默认 `publication` 为二维层应用闭合四框 `0.70 pt` 黑边、左下 `4.5 pt` 向内主刻度、无网格线、透明无框图例、常规 `Times New Roman` 刻度、中文自动 `\f:SimSun(...)` 混排以及克制学术色板与 `0.60 pt` 细黑边柱体。三维曲面、等高线与三维散点默认沿用 `classic` 原生模板，显式请求 `publication` 会在 `--dry-run` 报错。
+- 常规布局用顶层 `columns` 指定 1 至 3 列，最多 3 行。或给每层写 `"rect":[15,9,79,31]`，即相距页面左、上边缘的位置以及宽、高，单位为页面百分比，图框不得重叠。为刻度、图例和标题留白。`title` 指定面板标题，`xlabel`、`ylabel` 指定轴标题，`xlim`、`ylim` 用递增的两个数指定范围。`show_x_labels:false` 可在共享 X 的堆叠上层隐藏下轴刻度数字（仅二维层有效）。`zero:true` 增加单独的零参考线。`legend` 控制图例。
 - 顶层 `share_x:true` 统一全部图层的 X 范围，或仅给相关层相同的 `"x_group":"time"`。同组显式范围必须一致。这是在绘制时对齐范围，后续交互缩放各层独立。
 - 二维 `plots` 每项填 `table,x,y,kind`。`kind` 可用 `line`、`line-symbol`、`scatter`、`column`。可选 `color`（#RRGGBB）、`label` 图例名、`size` 点大小（1 至 48）、`dashed:true` 虚线、`annotate` 数值标签列名（最多 100 行）。首层散点或点线图可用 `yerr` 指定对称正误差列，各误差系列 X 一致。
 - [三维示例](../examples/surface.json) 另填 `z` 列名、`zlabel` 和可选 `zlim`。单独一层一个对象。均匀完整的网格用 `surface` 或 `contour`，按 Y 行、X 列升序创建矩阵，保留原始 XYZ 表并逐格复核。`contour` 只有 X、Y 轴，不用 `zlabel` 和 `zlim`。非均匀或散乱点用 `scatter3d`，不会自动插值。`result.verification.xyz` 给出极值位置，`matrix` 给出尺寸和坐标映射。三维 SVG 可能内嵌位图，`RASTER_3D` 提醒查看实际 PNG 和工程，不能宣称纯矢量。
